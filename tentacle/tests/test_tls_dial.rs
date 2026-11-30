@@ -152,10 +152,7 @@ fn test_tls_dial() {
     let (addr_sender, addr_receiver) = channel::oneshot::channel::<Multiaddr>();
 
     thread::spawn(move || {
-        let multi_addr_1 = Multiaddr::from_str(
-            "/dns4/127.0.0.1/tcp/0/tls/0x09cbaa785348dabd54c61f5f9964474f7bfad7df",
-        )
-        .unwrap();
+        let multi_addr_1 = Multiaddr::from_str("/dns4/127.0.0.1/tcp/0/tls/node0.test").unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut service = create(meta_1, shandle, "tests/certificates/node0/".to_string());
         rt.block_on(async move {

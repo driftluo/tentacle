@@ -838,7 +838,7 @@ mod tests {
             .encode(Bytes::from_static(b"init"), &mut read_buf)
             .expect("encode buffered first frame");
 
-        let mut parts = FramedParts::new(io, codec);
+        let mut parts = FramedParts::new::<Bytes>(io, codec);
         parts.read_buf = read_buf;
 
         let (_write, mut read) = split_spawn_framed(parts);
