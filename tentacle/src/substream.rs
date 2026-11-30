@@ -138,6 +138,45 @@ fn write_buf_over_threshold(
     write_buf_len > send_event_size || high_write_buf_len > send_event_size
 }
 
+/// Internal wrapper attached to `io::Error` produced by `Encoder::encode`.
+///
+/// `futures::stream::SplitSink` (used by `SubstreamWritePart`) buffers the item
+/// in `start_send` and defers calling the inner `Framed::start_send` /
+/// `Encoder::encode` until `poll_ready` or `poll_flush`. Tagging encode errors
+/// at the codec boundary lets both `Substream` and `SubstreamWritePart` tell
+/// local encoding failures apart from transport I/O errors without losing the
+/// original `io::Error`.
+#[derive(Debug)]
+struct EncodeError(io::Error);
+
+impl std::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for EncodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+fn tag_encode_error(err: io::Error) -> io::Error {
+    io::Error::new(err.kind(), EncodeError(err))
+}
+
+fn take_encode_error(err: io::Error) -> Result<io::Error, io::Error> {
+    if err.get_ref().is_some_and(|e| e.is::<EncodeError>()) {
+        let inner = err
+            .into_inner()
+            .and_then(|e| e.downcast::<EncodeError>().ok())
+            .expect("EncodeError type checked above");
+        Ok(inner.0)
+    } else {
+        Err(err)
+    }
+}
+
 #[inline]
 fn is_ignorable_close_error(error: &io::Error) -> bool {
     matches!(
@@ -150,10 +189,38 @@ fn is_ignorable_close_error(error: &io::Error) -> bool {
     )
 }
 
-/// Wraps a protocol codec so truncated frames on stream EOF (`Decoder::decode_eof`
-/// returning `ErrorKind::Other` with unconsumed bytes remaining) map to
-/// `ErrorKind::UnexpectedEof` and are filtered alongside normal disconnect errors,
-/// while genuine decode errors (e.g. `ErrorKind::InvalidData`) still propagate.
+/// Codec wrapper for `ProtocolSpawn` streams (`SubstreamWritePart` + `SubstreamReadPart`)
+/// that tags `Encoder::encode` failures with `EncodeError` while forwarding
+/// `Decoder::decode` and `Decoder::decode_eof` verbatim.
+pub(crate) struct EncodeTagCodec<U>(pub(crate) U);
+
+impl<U: Codec> Decoder for EncodeTagCodec<U> {
+    type Item = bytes::BytesMut;
+    type Error = io::Error;
+
+    fn decode(&mut self, src: &mut bytes::BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        self.0.decode(src)
+    }
+
+    fn decode_eof(&mut self, buf: &mut bytes::BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        self.0.decode_eof(buf)
+    }
+}
+
+impl<U: Codec> Encoder<bytes::Bytes> for EncodeTagCodec<U> {
+    type Error = io::Error;
+
+    fn encode(&mut self, item: bytes::Bytes, dst: &mut bytes::BytesMut) -> Result<(), Self::Error> {
+        self.0.encode(item, dst).map_err(tag_encode_error)
+    }
+}
+
+/// Wraps a protocol codec so `tokio_util::codec::Decoder`'s default truncated-EOF
+/// error (`ErrorKind::Other("bytes remaining on stream")` with unconsumed bytes
+/// remaining) maps to `ErrorKind::UnexpectedEof` and is filtered alongside normal
+/// disconnect errors, while genuine decode errors (e.g. `ErrorKind::InvalidData`),
+/// custom `decode_eof` `ErrorKind::Other` errors, and local `Encoder::encode`
+/// errors still propagate verbatim.
 pub(crate) struct SubstreamCodec<U>(U);
 
 impl<U: Codec> Decoder for SubstreamCodec<U> {
@@ -166,7 +233,13 @@ impl<U: Codec> Decoder for SubstreamCodec<U> {
 
     fn decode_eof(&mut self, buf: &mut bytes::BytesMut) -> Result<Option<Self::Item>, Self::Error> {
         match self.0.decode_eof(buf) {
-            Err(err) if err.kind() == ErrorKind::Other && !buf.is_empty() => {
+            Err(err)
+                if err.kind() == ErrorKind::Other
+                    && !buf.is_empty()
+                    && err
+                        .get_ref()
+                        .is_some_and(|e| e.to_string() == "bytes remaining on stream") =>
+            {
                 Err(io::Error::new(ErrorKind::UnexpectedEof, err))
             }
             other => other,
@@ -178,7 +251,7 @@ impl<U: Codec> Encoder<bytes::Bytes> for SubstreamCodec<U> {
     type Error = io::Error;
 
     fn encode(&mut self, item: bytes::Bytes, dst: &mut bytes::BytesMut) -> Result<(), Self::Error> {
-        self.0.encode(item, dst)
+        self.0.encode(item, dst).map_err(tag_encode_error)
     }
 }
 
@@ -362,10 +435,24 @@ where
     }
 
     /// Record a stream error so `close_proto_stream` emits `ProtocolEvent::Error`
-    /// (unless it is a benign disconnect error) before `ProtocolEvent::Close`.
+    /// (unless it is a benign transport disconnect error) before `ProtocolEvent::Close`.
+    /// Tagged `EncodeError` values are unwrapped and always preserved verbatim.
     fn record_error(&mut self, error: io::Error) {
+        match take_encode_error(error) {
+            Ok(encode_err) => self.record_fatal_error(encode_err),
+            Err(io_err) => {
+                self.dead = true;
+                if !is_ignorable_close_error(&io_err) && self.pending_error.is_none() {
+                    self.pending_error = Some(io_err);
+                }
+            }
+        }
+    }
+
+    /// Record a local codec or hook error verbatim without transport-disconnect filtering.
+    fn record_fatal_error(&mut self, error: io::Error) {
         self.dead = true;
-        if !is_ignorable_close_error(&error) && self.pending_error.is_none() {
+        if self.pending_error.is_none() {
             self.pending_error = Some(error);
         }
     }
@@ -481,7 +568,7 @@ where
                     Some(ref function) => match function(data) {
                         Ok(data) => data,
                         Err(err) => {
-                            self.record_error(err);
+                            self.record_fatal_error(err);
                             return Poll::Ready(None);
                         }
                     },
@@ -540,10 +627,7 @@ where
         {
             self.output(cx);
 
-            match self.send_data(cx) {
-                Ok(()) => Ok(()),
-                Err(err) => Err(err),
-            }
+            self.send_data(cx)
         } else {
             Ok(())
         }
@@ -815,10 +899,7 @@ where
         {
             self.output(cx);
 
-            match self.send_data(cx) {
-                Ok(()) => Ok(()),
-                Err(err) => Err(err),
-            }
+            self.send_data(cx)
         } else {
             Ok(())
         }
@@ -880,11 +961,22 @@ where
     }
 
     /// Record a stream error so `close_proto_stream` emits `ProtocolEvent::Error`
-    /// (unless it is a benign disconnect error) before `ProtocolEvent::Close`.
+    /// (unless it is a benign transport disconnect error) before `ProtocolEvent::Close`.
+    /// Tagged `EncodeError` values are unwrapped and always preserved verbatim.
     fn record_error(&mut self, error: io::Error) {
-        self.dead = true;
-        if !is_ignorable_close_error(&error) && self.pending_error.is_none() {
-            self.pending_error = Some(error);
+        match take_encode_error(error) {
+            Ok(encode_err) => {
+                self.dead = true;
+                if self.pending_error.is_none() {
+                    self.pending_error = Some(encode_err);
+                }
+            }
+            Err(io_err) => {
+                self.dead = true;
+                if !is_ignorable_close_error(&io_err) && self.pending_error.is_none() {
+                    self.pending_error = Some(io_err);
+                }
+            }
         }
     }
 
@@ -1185,5 +1277,49 @@ mod tests {
         let mut oversized = BytesMut::from(&[0u8, 0, 1, 0, 1, 2, 3, 4][..]);
         let err = fresh_codec.decode_eof(&mut oversized).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn substream_codec_preserves_custom_other_error_at_eof() {
+        use bytes::{Bytes, BytesMut};
+        use std::io::{self, ErrorKind};
+        use tokio_util::codec::{Decoder, Encoder};
+
+        struct CustomEofOtherCodec;
+
+        impl Decoder for CustomEofOtherCodec {
+            type Item = BytesMut;
+            type Error = io::Error;
+
+            fn decode(&mut self, _src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+                Ok(None)
+            }
+
+            fn decode_eof(
+                &mut self,
+                buf: &mut BytesMut,
+            ) -> Result<Option<Self::Item>, Self::Error> {
+                if !buf.is_empty() {
+                    Err(io::Error::other("custom eof error"))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+
+        impl Encoder<Bytes> for CustomEofOtherCodec {
+            type Error = io::Error;
+
+            fn encode(&mut self, item: Bytes, dst: &mut BytesMut) -> Result<(), Self::Error> {
+                dst.extend_from_slice(&item);
+                Ok(())
+            }
+        }
+
+        let mut codec = super::SubstreamCodec(CustomEofOtherCodec);
+        let mut remaining = BytesMut::from(&b"leftover"[..]);
+        let err = codec.decode_eof(&mut remaining).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Other);
+        assert_eq!(err.to_string(), "custom eof error");
     }
 }

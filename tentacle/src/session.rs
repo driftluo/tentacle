@@ -31,7 +31,9 @@ use crate::{
         config::{Meta, SessionConfig},
         future_task::BoxedFutureTask,
     },
-    substream::{ProtocolEvent, SubstreamBuilder, SubstreamInner, SubstreamWritePartBuilder},
+    substream::{
+        EncodeTagCodec, ProtocolEvent, SubstreamBuilder, SubstreamInner, SubstreamWritePartBuilder,
+    },
     transports::MultiIncoming,
 };
 
@@ -453,7 +455,9 @@ impl Session {
 
         match proto.spawn {
             Some(ref spawn) => {
-                let mut part = FramedParts::new(raw_part.io, (proto.codec)());
+                let codec: Box<dyn crate::traits::Codec + Send + 'static> =
+                    Box::new(EncodeTagCodec((proto.codec)()));
+                let mut part = FramedParts::new(raw_part.io, codec);
                 part.read_buf = raw_part.read_buf;
                 part.write_buf = raw_part.write_buf;
                 let (write, read) = split_spawn_framed(part);

@@ -49,7 +49,9 @@ use crate::{
         future_task::BoxedFutureTask,
     },
     session::{SessionEvent, SessionMeta, SessionState, split_spawn_framed},
-    substream::{ProtocolEvent, SubstreamBuilder, SubstreamInner, SubstreamWritePartBuilder},
+    substream::{
+        EncodeTagCodec, ProtocolEvent, SubstreamBuilder, SubstreamInner, SubstreamWritePartBuilder,
+    },
 };
 
 /// Successfully-handshaken QUIC connection paired with the remote secio
@@ -393,7 +395,9 @@ impl QuicSession {
 
         match proto.spawn {
             Some(ref spawn) => {
-                let mut part = FramedParts::new(raw_part.io, (proto.codec)());
+                let codec: Box<dyn crate::traits::Codec + Send + 'static> =
+                    Box::new(EncodeTagCodec((proto.codec)()));
+                let mut part = FramedParts::new(raw_part.io, codec);
                 part.read_buf = raw_part.read_buf;
                 part.write_buf = raw_part.write_buf;
                 let (write, read) = split_spawn_framed(part);
