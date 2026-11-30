@@ -11,7 +11,9 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio_util::codec::{Framed, length_delimited::LengthDelimitedCodec};
+use tokio_util::codec::{
+    Decoder, Encoder, Framed, FramedParts, length_delimited::LengthDelimitedCodec,
+};
 
 use crate::{
     ProtocolId, StreamId,
@@ -136,6 +138,50 @@ fn write_buf_over_threshold(
     write_buf_len > send_event_size || high_write_buf_len > send_event_size
 }
 
+#[inline]
+fn is_ignorable_close_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::NotConnected
+            | ErrorKind::UnexpectedEof
+    )
+}
+
+/// Wraps a protocol codec so truncated frames on stream EOF (`Decoder::decode_eof`
+/// returning `ErrorKind::Other` with unconsumed bytes remaining) map to
+/// `ErrorKind::UnexpectedEof` and are filtered alongside normal disconnect errors,
+/// while genuine decode errors (e.g. `ErrorKind::InvalidData`) still propagate.
+pub(crate) struct SubstreamCodec<U>(U);
+
+impl<U: Codec> Decoder for SubstreamCodec<U> {
+    type Item = bytes::BytesMut;
+    type Error = io::Error;
+
+    fn decode(&mut self, src: &mut bytes::BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        self.0.decode(src)
+    }
+
+    fn decode_eof(&mut self, buf: &mut bytes::BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        match self.0.decode_eof(buf) {
+            Err(err) if err.kind() == ErrorKind::Other && !buf.is_empty() => {
+                Err(io::Error::new(ErrorKind::UnexpectedEof, err))
+            }
+            other => other,
+        }
+    }
+}
+
+impl<U: Codec> Encoder<bytes::Bytes> for SubstreamCodec<U> {
+    type Error = io::Error;
+
+    fn encode(&mut self, item: bytes::Bytes, dst: &mut bytes::BytesMut) -> Result<(), Self::Error> {
+        self.0.encode(item, dst)
+    }
+}
+
 /// Each custom protocol in a session corresponds to a sub stream
 /// Can be seen as the route of each protocol
 pub(crate) struct Substream<U> {
@@ -152,6 +198,7 @@ pub(crate) struct Substream<U> {
     write_buf: VecDeque<bytes::Bytes>,
     dead: bool,
     keep_buffer: bool,
+    pending_error: Option<io::Error>,
 
     /// Send event to session
     event_sender: Buffer<ProtocolEvent>,
@@ -263,6 +310,12 @@ where
         if !self.keep_buffer {
             self.event_sender.clear()
         }
+        if let Some(error) = self.pending_error.take() {
+            self.event_sender.push(ProtocolEvent::Error {
+                proto_id: self.proto_id,
+                error,
+            });
+        }
 
         if let Some(ref mut service_proto_sender) = self.service_proto_sender {
             let (mut sender, mut events) = service_proto_sender.take();
@@ -308,22 +361,13 @@ where
         }
     }
 
-    /// When send or receive message error, output error and close stream
-    fn error_close(&mut self, cx: &mut Context, error: io::Error) {
+    /// Record a stream error so `close_proto_stream` emits `ProtocolEvent::Error`
+    /// (unless it is a benign disconnect error) before `ProtocolEvent::Close`.
+    fn record_error(&mut self, error: io::Error) {
         self.dead = true;
-        match error.kind() {
-            ErrorKind::BrokenPipe
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::ConnectionReset
-            | ErrorKind::NotConnected
-            | ErrorKind::UnexpectedEof => return,
-            _ => (),
+        if !is_ignorable_close_error(&error) && self.pending_error.is_none() {
+            self.pending_error = Some(error);
         }
-        self.event_sender.push(ProtocolEvent::Error {
-            proto_id: self.proto_id,
-            error,
-        });
-        self.close_proto_stream(cx);
     }
 
     /// Handling commands send by session
@@ -340,14 +384,7 @@ where
                         "protocol [{}] close because of extern network",
                         self.proto_id
                     );
-                    self.output_event(
-                        cx,
-                        ProtocolEvent::Error {
-                            proto_id: self.proto_id,
-                            error: err,
-                        },
-                    );
-                    self.dead = true;
+                    self.record_error(err);
                 }
             }
             ProtocolEvent::Close { .. } => {
@@ -377,13 +414,6 @@ where
         if self.dead {
             self.output(cx);
         }
-    }
-
-    /// Send event to user
-    #[inline]
-    fn output_event(&mut self, cx: &mut Context, event: ProtocolEvent) {
-        self.event_sender.push(event);
-        self.output(cx);
     }
 
     #[inline]
@@ -451,7 +481,7 @@ where
                     Some(ref function) => match function(data) {
                         Ok(data) => data,
                         Err(err) => {
-                            self.error_close(cx, err);
+                            self.record_error(err);
                             return Poll::Ready(None);
                         }
                     },
@@ -481,7 +511,7 @@ where
             Poll::Pending => Poll::Pending,
             Poll::Ready(Some(Err(err))) => {
                 debug!("sub stream codec error: {:?}", err);
-                self.error_close(cx, err);
+                self.record_error(err);
                 Poll::Ready(None)
             }
         }
@@ -542,7 +572,8 @@ where
                 "Substream({}) finished with flush error: {:?}",
                 self.id, err
             );
-            self.error_close(cx, err);
+            self.record_error(err);
+            self.close_proto_stream(cx);
             return Poll::Ready(None);
         }
 
@@ -558,6 +589,11 @@ where
         let mut is_pending = self.recv_frame(cx).is_pending();
 
         is_pending &= self.recv_event(cx).is_pending();
+
+        if self.dead || self.context.closed.load(Ordering::SeqCst) {
+            self.close_proto_stream(cx);
+            return Poll::Ready(None);
+        }
 
         if is_pending {
             Poll::Pending
@@ -640,10 +676,16 @@ impl SubstreamBuilder {
         self
     }
 
-    pub fn build<U>(self, substream: Framed<SubstreamInner, U>) -> Substream<U>
+    pub fn build<U>(self, substream: Framed<SubstreamInner, U>) -> Substream<SubstreamCodec<U>>
     where
         U: Codec,
     {
+        let raw_part = substream.into_parts();
+        let mut part = FramedParts::new(raw_part.io, SubstreamCodec(raw_part.codec));
+        part.read_buf = raw_part.read_buf;
+        part.write_buf = raw_part.write_buf;
+        let substream = Framed::from_parts(part);
+
         Substream {
             substream,
             id: self.id,
@@ -656,6 +698,7 @@ impl SubstreamBuilder {
             write_buf: VecDeque::new(),
             dead: false,
             keep_buffer: self.keep_buffer,
+            pending_error: None,
 
             event_sender: Buffer::new(self.event_sender),
             event_receiver: self.event_receiver,
@@ -675,6 +718,7 @@ pub(crate) struct SubstreamWritePart<U> {
     proto_id: ProtocolId,
 
     dead: bool,
+    pending_error: Option<io::Error>,
     config: SessionConfig,
 
     /// The buffer will be prioritized for send to underlying network
@@ -794,14 +838,7 @@ where
                         "protocol [{}] close because of extern network",
                         self.proto_id
                     );
-                    self.output_event(
-                        cx,
-                        ProtocolEvent::Error {
-                            proto_id: self.proto_id,
-                            error: err,
-                        },
-                    );
-                    self.dead = true;
+                    self.record_error(err);
                 }
             }
             ProtocolEvent::Close { .. } => {
@@ -842,28 +879,25 @@ where
         }
     }
 
-    /// When send or receive message error, output error and close stream
-    fn error_close(&mut self, cx: &mut Context, error: io::Error) {
+    /// Record a stream error so `close_proto_stream` emits `ProtocolEvent::Error`
+    /// (unless it is a benign disconnect error) before `ProtocolEvent::Close`.
+    fn record_error(&mut self, error: io::Error) {
         self.dead = true;
-        match error.kind() {
-            ErrorKind::BrokenPipe
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::ConnectionReset
-            | ErrorKind::NotConnected
-            | ErrorKind::UnexpectedEof => return,
-            _ => (),
+        if !is_ignorable_close_error(&error) && self.pending_error.is_none() {
+            self.pending_error = Some(error);
         }
-        self.event_sender.push(ProtocolEvent::Error {
-            proto_id: self.proto_id,
-            error,
-        });
-        self.close_proto_stream(cx);
     }
 
     fn close_proto_stream(&mut self, cx: &mut Context) {
         self.event_receiver.close();
         if let Poll::Ready(Err(e)) = Pin::new(&mut self.substream).poll_close(cx) {
             log::trace!("sub stream poll shutdown err {}", e)
+        }
+        if let Some(error) = self.pending_error.take() {
+            self.event_sender.push(ProtocolEvent::Error {
+                proto_id: self.proto_id,
+                error,
+            });
         }
         if !self.context.closed.load(Ordering::SeqCst) {
             let (mut sender, mut events) = self.event_sender.take();
@@ -880,13 +914,6 @@ where
         } else {
             self.output(cx);
         }
-    }
-
-    /// Send event to user
-    #[inline]
-    fn output_event(&mut self, cx: &mut Context, event: ProtocolEvent) {
-        self.event_sender.push(event);
-        self.output(cx);
     }
 
     #[inline]
@@ -920,7 +947,8 @@ where
                 "Substream({}) finished with flush error: {:?}",
                 self.id, err
             );
-            self.error_close(cx, err);
+            self.record_error(err);
+            self.close_proto_stream(cx);
             return Poll::Ready(None);
         }
 
@@ -934,6 +962,11 @@ where
         futures::ready!(crate::runtime::poll_proceed(cx));
 
         let is_pending = self.recv_event(cx).is_pending();
+
+        if self.dead || self.context.closed.load(Ordering::SeqCst) {
+            self.close_proto_stream(cx);
+            return Poll::Ready(None);
+        }
 
         if is_pending {
             Poll::Pending
@@ -1064,6 +1097,7 @@ impl SubstreamWritePartBuilder {
 
             write_buf: VecDeque::new(),
             dead: false,
+            pending_error: None,
 
             event_sender: Buffer::new(self.event_sender),
             event_receiver: self.event_receiver,
@@ -1111,5 +1145,45 @@ mod tests {
     #[test]
     fn write_buf_over_threshold_blocks_when_both_full() {
         assert!(write_buf_over_threshold(5, 5, 1));
+    }
+
+    #[test]
+    fn substream_codec_maps_truncated_eof_to_unexpected_eof() {
+        use bytes::BytesMut;
+        use std::io::ErrorKind;
+        use tokio_util::codec::{Decoder, length_delimited};
+
+        let mut codec = super::SubstreamCodec(
+            length_delimited::Builder::new()
+                .max_frame_length(64)
+                .new_codec(),
+        );
+
+        // Clean EOF on empty buffer returns Ok(None).
+        let mut empty = BytesMut::new();
+        assert_eq!(codec.decode_eof(&mut empty).unwrap(), None);
+
+        // Complete valid frame at EOF is still decoded.
+        let mut complete = BytesMut::from(&[0u8, 0, 0, 2, b'o', b'k'][..]);
+        assert_eq!(
+            codec.decode_eof(&mut complete).unwrap().as_deref(),
+            Some(&b"ok"[..])
+        );
+        assert_eq!(codec.decode_eof(&mut complete).unwrap(), None);
+
+        // Truncated frame at EOF maps `ErrorKind::Other` to `ErrorKind::UnexpectedEof`.
+        let mut truncated = BytesMut::from(&[0u8, 0, 0, 32, 1, 2, 3][..]);
+        let err = codec.decode_eof(&mut truncated).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+
+        // Oversized frame header at EOF still surfaces `ErrorKind::InvalidData`.
+        let mut fresh_codec = super::SubstreamCodec(
+            length_delimited::Builder::new()
+                .max_frame_length(64)
+                .new_codec(),
+        );
+        let mut oversized = BytesMut::from(&[0u8, 0, 1, 0, 1, 2, 3, 4][..]);
+        let err = fresh_codec.decode_eof(&mut oversized).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
     }
 }

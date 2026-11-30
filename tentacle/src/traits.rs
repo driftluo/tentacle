@@ -263,6 +263,10 @@ impl Decoder for Box<dyn Codec + Send + 'static> {
     fn decode(&mut self, src: &mut bytes::BytesMut) -> Result<Option<Self::Item>, Self::Error> {
         Decoder::decode(&mut **self, src)
     }
+
+    fn decode_eof(&mut self, buf: &mut bytes::BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        Decoder::decode_eof(&mut **self, buf)
+    }
 }
 
 impl Encoder<bytes::Bytes> for Box<dyn Codec + Send + 'static> {
