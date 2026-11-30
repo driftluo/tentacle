@@ -561,12 +561,13 @@ fn test_encode_unexpected_eof_delivered_on_substream() {
         loop {
             let err_len = client_events.protocol_errors.lock().unwrap().len();
             let disc = client_state.disconnected.load(Ordering::SeqCst);
-            if err_len >= 1 && disc >= 1 {
+            let peer_disc = server_state.disconnected.load(Ordering::SeqCst);
+            if err_len >= 1 && disc >= 1 && peer_disc >= 1 {
                 break;
             }
             assert!(
                 Instant::now() < deadline,
-                "expected encode ProtocolError(UnexpectedEof) (errors={err_len}, disconnected={disc})"
+                "expected encode ProtocolError(UnexpectedEof) and disconnects (errors={err_len}, disconnected={disc}, peer_disconnected={peer_disc})"
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

@@ -814,7 +814,7 @@ pub(crate) struct SubstreamWritePart<U> {
     proto_id: ProtocolId,
 
     dead: bool,
-    pending_error: Option<io::Error>,
+    error_recorded: bool,
     config: SessionConfig,
 
     /// The buffer will be prioritized for send to underlying network
@@ -969,6 +969,16 @@ where
         }
     }
 
+    fn queue_error(&mut self, error: io::Error) {
+        if !self.error_recorded {
+            self.error_recorded = true;
+            self.event_sender.push(ProtocolEvent::Error {
+                proto_id: self.proto_id,
+                error,
+            });
+        }
+    }
+
     fn poll_close_substream(&mut self, cx: &mut Context) -> Poll<()> {
         loop {
             match Pin::new(&mut self.substream).poll_close(cx) {
@@ -976,9 +986,7 @@ where
                 Poll::Ready(Ok(())) => return Poll::Ready(()),
                 Poll::Ready(Err(e)) => match take_encode_error(e) {
                     Ok(encode_err) => {
-                        if self.pending_error.is_none() {
-                            self.pending_error = Some(encode_err);
-                        }
+                        self.queue_error(encode_err);
                         // `SplitSink::poll_close` returned the deferred encode error
                         // before closing the underlying transport; loop to drive
                         // actual transport shutdown now that the slot is empty.
@@ -992,21 +1000,16 @@ where
         }
     }
 
-    /// Record a stream error so `close_proto_stream` emits `ProtocolEvent::Error`
+    /// Record a stream error so `ProtocolEvent::Error` is queued immediately
     /// (unless it is a benign transport disconnect error) before `ProtocolEvent::Close`.
     /// Tagged `EncodeError` values are unwrapped and always preserved verbatim.
     fn record_error(&mut self, error: io::Error) {
+        self.dead = true;
         match take_encode_error(error) {
-            Ok(encode_err) => {
-                self.dead = true;
-                if self.pending_error.is_none() {
-                    self.pending_error = Some(encode_err);
-                }
-            }
+            Ok(encode_err) => self.queue_error(encode_err),
             Err(io_err) => {
-                self.dead = true;
-                if !is_ignorable_close_error(&io_err) && self.pending_error.is_none() {
-                    self.pending_error = Some(io_err);
+                if !is_ignorable_close_error(&io_err) {
+                    self.queue_error(io_err);
                 }
             }
         }
@@ -1016,16 +1019,13 @@ where
         self.event_receiver.close();
         if !self.context.closed.load(Ordering::SeqCst) {
             if self.poll_close_substream(cx).is_pending() {
+                if !self.event_sender.is_empty() {
+                    self.output(cx);
+                }
                 return Poll::Pending;
             }
         } else {
             let _ignore = self.poll_close_substream(cx);
-        }
-        if let Some(error) = self.pending_error.take() {
-            self.event_sender.push(ProtocolEvent::Error {
-                proto_id: self.proto_id,
-                error,
-            });
         }
         if !self.context.closed.load(Ordering::SeqCst) {
             let (mut sender, mut events) = self.event_sender.take();
@@ -1232,7 +1232,7 @@ impl SubstreamWritePartBuilder {
 
             write_buf: VecDeque::new(),
             dead: false,
-            pending_error: None,
+            error_recorded: false,
 
             event_sender: Buffer::new(self.event_sender),
             event_receiver: self.event_receiver,
@@ -1414,5 +1414,215 @@ mod tests {
             let unwrapped = super::take_encode_error(err).unwrap();
             assert_eq!(unwrapped.kind(), ErrorKind::UnexpectedEof);
         }
+    }
+
+    #[tokio::test]
+    async fn substream_write_part_delivers_encode_error_while_poll_close_is_pending() {
+        use bytes::{Bytes, BytesMut};
+        use futures::{SinkExt, StreamExt, channel::mpsc};
+        use std::{
+            fmt,
+            io::{self, ErrorKind},
+            sync::{
+                Arc,
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+        use tokio::io::{AsyncReadExt, duplex};
+        use tokio_util::codec::{Decoder, Encoder, Framed, LengthDelimitedCodec};
+
+        use super::{EncodeTagCodec, ProtocolEvent, SubstreamInner, SubstreamWritePartBuilder};
+        use crate::{
+            ProtocolId, SessionId,
+            channel::mpsc as priority_mpsc,
+            context::SessionContext,
+            service::{SessionType, config::SessionConfig},
+        };
+
+        #[derive(Debug)]
+        struct TestEncodeMarker;
+
+        impl fmt::Display for TestEncodeMarker {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("test encode failure")
+            }
+        }
+
+        impl std::error::Error for TestEncodeMarker {}
+
+        struct TriggerFailCodec {
+            inner: LengthDelimitedCodec,
+        }
+
+        impl Decoder for TriggerFailCodec {
+            type Item = BytesMut;
+            type Error = io::Error;
+
+            fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+                self.inner.decode(src)
+            }
+        }
+
+        impl Encoder<Bytes> for TriggerFailCodec {
+            type Error = io::Error;
+
+            fn encode(&mut self, item: Bytes, dst: &mut BytesMut) -> Result<(), Self::Error> {
+                if item.as_ref() == b"boom" {
+                    dst.extend_from_slice(b"prefix");
+                    Err(io::Error::new(ErrorKind::UnexpectedEof, TestEncodeMarker))
+                } else {
+                    self.inner.encode(item, dst)
+                }
+            }
+        }
+
+        let (client_io, server_io) = duplex(512 * 1024);
+        let mut client_yamux = yamux::Session::new_client(client_io, yamux::Config::default());
+        let mut server_yamux = yamux::Session::new_server(server_io, yamux::Config::default());
+
+        let client_stream = client_yamux.open_stream().unwrap();
+        let client_yamux_task =
+            tokio::spawn(async move { while let Some(Ok(_)) = client_yamux.next().await {} });
+        let (server_stream_tx, server_stream_rx) = futures::channel::oneshot::channel();
+        let server_yamux_task = tokio::spawn(async move {
+            let mut server_stream_tx = Some(server_stream_tx);
+            while let Some(Ok(stream)) = server_yamux.next().await {
+                if let Some(tx) = server_stream_tx.take() {
+                    let _ignore = tx.send(stream);
+                }
+            }
+        });
+
+        let proto_id = ProtocolId::new(1);
+        let (event_tx, mut event_rx) = mpsc::channel(16);
+        let (mut proto_tx, proto_rx) = priority_mpsc::channel(16);
+        let closed = Arc::new(AtomicBool::new(false));
+        let context = Arc::new(SessionContext::new(
+            SessionId::new(1),
+            "/ip4/127.0.0.1/tcp/1".parse().unwrap(),
+            SessionType::Outbound,
+            None,
+            Arc::clone(&closed),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+
+        let framed = Framed::new(
+            SubstreamInner::Yamux(client_stream),
+            EncodeTagCodec(TriggerFailCodec {
+                inner: LengthDelimitedCodec::new(),
+            }),
+        );
+        let (write_half, mut read_half) = framed.split();
+        let read_half_task =
+            tokio::spawn(async move { while let Some(Ok(_)) = read_half.next().await {} });
+        let mut write_part = SubstreamWritePartBuilder::new(event_tx, proto_rx, context)
+            .proto_id(proto_id)
+            .stream_id(1)
+            .config(SessionConfig::default())
+            .build(write_half);
+
+        let writer_done = Arc::new(AtomicBool::new(false));
+        let writer_done_flag = Arc::clone(&writer_done);
+        let writer_task = tokio::spawn(async move {
+            while write_part.next().await.is_some() {}
+            writer_done_flag.store(true, Ordering::SeqCst);
+        });
+
+        // 1. Fill yamux's 256 KiB stream window completely, then queue a small valid
+        // frame (100 B + 4 B header < 8 KiB backpressure boundary) so it remains in
+        // `Framed`'s write buffer while yamux window is 0.
+        let window_fill = Bytes::from(vec![0x11; 256 * 1024 - 4]);
+        let small_valid = Bytes::from(vec![0x22; 100]);
+        proto_tx
+            .send(ProtocolEvent::Message { data: window_fill })
+            .await
+            .unwrap();
+        let mut server_stream = tokio::time::timeout(Duration::from_secs(5), server_stream_rx)
+            .await
+            .expect("server yamux stream accepted")
+            .unwrap();
+        proto_tx
+            .send(ProtocolEvent::Message { data: small_valid })
+            .await
+            .unwrap();
+
+        // 2. Trigger local encode error. `poll_close` will return `Pending` while
+        // trying to flush the buffered 104-byte valid frame into the full yamux window,
+        // yet `ProtocolEvent::Error` must be delivered immediately while close is pending.
+        proto_tx
+            .send(ProtocolEvent::Message {
+                data: Bytes::from_static(b"boom"),
+            })
+            .await
+            .unwrap();
+
+        let first_event = tokio::time::timeout(Duration::from_secs(5), event_rx.next())
+            .await
+            .expect("ProtocolEvent::Error must be delivered while poll_close is pending")
+            .expect("event_rx still open");
+        match first_event {
+            ProtocolEvent::Error {
+                proto_id: pid,
+                error,
+            } => {
+                assert_eq!(pid, proto_id);
+                assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+                assert!(
+                    error.get_ref().is_some_and(|e| e.is::<TestEncodeMarker>()),
+                    "original inner encode error type must be preserved"
+                );
+            }
+            other => panic!("expected ProtocolEvent::Error, got {other:?}"),
+        }
+        assert!(
+            !writer_done.load(Ordering::SeqCst),
+            "writer should still be pending on transport close while yamux window is full"
+        );
+        assert!(
+            event_rx.try_recv().is_err(),
+            "no Close or duplicate Error should arrive before transport close completes"
+        );
+
+        // 3. Drain the server yamux stream so window updates unblock `poll_close`.
+        let mut received = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            server_stream.read_to_end(&mut received),
+        )
+        .await
+        .expect("server stream should observe EOF once writer finishes close")
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), writer_task)
+            .await
+            .expect("writer task should exit after close completes")
+            .unwrap();
+        assert!(writer_done.load(Ordering::SeqCst));
+
+        // 4. After the writer exits, only `ProtocolEvent::Close` follows (still 1 error total).
+        let second_event = tokio::time::timeout(Duration::from_secs(5), event_rx.next())
+            .await
+            .expect("ProtocolEvent::Close expected after writer exits")
+            .expect("Close event");
+        assert!(
+            matches!(second_event, ProtocolEvent::Close { proto_id: pid, .. } if pid == proto_id),
+            "expected ProtocolEvent::Close, got {second_event:?}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), event_rx.next())
+                .await
+                .unwrap()
+                .is_none(),
+            "no duplicate Error or extra events after Close"
+        );
+        assert_eq!(
+            received.len(),
+            256 * 1024 + 104,
+            "buffered valid frames must flush intact with zero bytes from failed encode"
+        );
+
+        read_half_task.abort();
+        client_yamux_task.abort();
+        server_yamux_task.abort();
     }
 }
