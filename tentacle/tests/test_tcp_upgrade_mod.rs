@@ -101,10 +101,7 @@ fn test_tcp_upgrade_mod(secio: bool) {
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     thread::spawn(move || {
-        let multi_addr_1 = Multiaddr::from_str(
-            "/dns4/127.0.0.1/tcp/0/tls/0x09cbaa785348dabd54c61f5f9964474f7bfad7df",
-        )
-        .unwrap();
+        let multi_addr_1 = Multiaddr::from_str("/dns4/127.0.0.1/tcp/0/tls/node0.test").unwrap();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut service = create(
             secio,

@@ -129,8 +129,7 @@ fn clint_node_connect(path: String, dial_address: Multiaddr) {
 fn test_tls_reconnect_ok() {
     let (receiver, dail_addr) = server_node(
         "tests/certificates/node0/".to_string(),
-        Multiaddr::from_str("/ip4/127.0.0.1/tcp/0/tls/0x09cbaa785348dabd54c61f5f9964474f7bfad7df")
-            .unwrap(),
+        Multiaddr::from_str("/ip4/127.0.0.1/tcp/0/tls/node0.test").unwrap(),
     );
 
     for _ in 0..2 {
@@ -144,8 +143,7 @@ fn test_tls_reconnect_ok() {
 fn test_tls_reconnect_wrong() {
     let (receiver, dail_addr) = server_node(
         "tests/certificates/node0/".to_string(),
-        Multiaddr::from_str("/ip4/127.0.0.1/tcp/0/tls/0x09cbaa785348dabd54c61f5f9964474f7bfad7df")
-            .unwrap(),
+        Multiaddr::from_str("/ip4/127.0.0.1/tcp/0/tls/node0.test").unwrap(),
     );
 
     // the first round everything is ok, but the second round node1 can't connect node0, and the
