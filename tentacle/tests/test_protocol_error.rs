@@ -201,6 +201,9 @@ impl Encoder<Bytes> for FailOnEncodeCodec {
 
     fn encode(&mut self, item: Bytes, dst: &mut BytesMut) -> Result<(), Self::Error> {
         if item.as_ref() == self.trigger {
+            // Write partial bytes before failing to verify Tentacle truncates `dst`
+            // back to its pre-encode length and never flushes garbage on close.
+            dst.extend_from_slice(b"prefix");
             Err(io::Error::new(self.error_kind, CustomEncodeError))
         } else {
             self.inner.encode(item, dst)
@@ -495,6 +498,7 @@ fn test_encode_unexpected_eof_delivered_on_substream() {
     let (server_proto, server_state) = TrackingProtocol::new();
     let server_meta = MetaBuilder::new()
         .id(proto_id)
+        .codec(|| Box::new(RawBytesCodec))
         .service_handle(move || ProtocolHandle::Callback(Box::new(server_proto)))
         .build();
     let mut server = ServiceBuilder::default()
@@ -613,6 +617,7 @@ fn test_encode_unexpected_eof_delivered_on_substream_write_part() {
     let (server_proto, server_state) = TrackingProtocol::new();
     let server_meta = MetaBuilder::new()
         .id(proto_id)
+        .codec(|| Box::new(RawBytesCodec))
         .service_handle(move || ProtocolHandle::Callback(Box::new(server_proto)))
         .build();
     let mut server = ServiceBuilder::default()
@@ -674,10 +679,14 @@ fn test_encode_unexpected_eof_delivered_on_substream_write_part() {
             .unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        while client_events.protocol_errors.lock().unwrap().is_empty() {
+        while client_events.protocol_errors.lock().unwrap().is_empty()
+            || server_state.disconnected.load(Ordering::SeqCst) < 1
+        {
             assert!(
                 Instant::now() < deadline,
-                "expected SubstreamWritePart encode ProtocolError(UnexpectedEof)"
+                "expected SubstreamWritePart encode ProtocolError(UnexpectedEof) and peer disconnect (errors={}, peer_disc={})",
+                client_events.protocol_errors.lock().unwrap().len(),
+                server_state.disconnected.load(Ordering::SeqCst)
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -690,6 +699,7 @@ fn test_encode_unexpected_eof_delivered_on_substream_write_part() {
             errors[0].is_custom_encode_error,
             "original inner encode error type must be preserved verbatim"
         );
+        assert_eq!(server_state.disconnected.load(Ordering::SeqCst), 1);
         assert_eq!(server_state.received.load(Ordering::SeqCst), 0);
 
         server_task.abort();
@@ -922,6 +932,9 @@ fn test_mid_frame_eof_does_not_emit_protocol_error() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
+        // Reset `partial_seen` after the first valid frame in case TCP split it across reads.
+        partial_seen.store(false, Ordering::SeqCst);
+
         // 2. Send a truncated frame (declared length 500, only 4 payload bytes), wait until
         // the server decoder has buffered the partial bytes, then close proto_1.
         client_control
@@ -955,14 +968,11 @@ fn test_mid_frame_eof_does_not_emit_protocol_error() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        // 3. Reopen proto_1 and wait for both sides to reconnect (confirming `Session`
-        // processed `ProtocolEvent::Close` and any preceding `ProtocolEvent::Error`),
+        // 3. Reopen proto_1 (retrying until Session finishes processing the prior
+        // `ProtocolEvent::Close`) and wait for both sides to reconnect (confirming
+        // `Session` processed `ProtocolEvent::Close` and any preceding `ProtocolEvent::Error`),
         // then disconnect the session and wait for `ServiceEvent::SessionClose` on
         // `RecordingServiceHandle` (which drains the same FIFO `handle_sender`).
-        client_control
-            .open_protocol(session_id, proto_1)
-            .await
-            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while server_p1_state.connected.load(Ordering::SeqCst) < 2
             || client_p1_state.connected.load(Ordering::SeqCst) < 2
@@ -971,6 +981,10 @@ fn test_mid_frame_eof_does_not_emit_protocol_error() {
                 Instant::now() < deadline,
                 "proto_1 failed to reopen after mid-frame EOF"
             );
+            client_control
+                .open_protocol(session_id, proto_1)
+                .await
+                .unwrap();
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 

@@ -165,6 +165,18 @@ fn tag_encode_error(err: io::Error) -> io::Error {
     io::Error::new(err.kind(), EncodeError(err))
 }
 
+fn encode_and_tag<U: Codec>(
+    codec: &mut U,
+    item: bytes::Bytes,
+    dst: &mut bytes::BytesMut,
+) -> Result<(), io::Error> {
+    let original_len = dst.len();
+    codec.encode(item, dst).map_err(|err| {
+        dst.truncate(original_len);
+        tag_encode_error(err)
+    })
+}
+
 fn take_encode_error(err: io::Error) -> Result<io::Error, io::Error> {
     if err.get_ref().is_some_and(|e| e.is::<EncodeError>()) {
         let inner = err
@@ -211,7 +223,7 @@ impl<U: Codec> Encoder<bytes::Bytes> for EncodeTagCodec<U> {
     type Error = io::Error;
 
     fn encode(&mut self, item: bytes::Bytes, dst: &mut bytes::BytesMut) -> Result<(), Self::Error> {
-        self.0.encode(item, dst).map_err(tag_encode_error)
+        encode_and_tag(&mut self.0, item, dst)
     }
 }
 
@@ -251,7 +263,7 @@ impl<U: Codec> Encoder<bytes::Bytes> for SubstreamCodec<U> {
     type Error = io::Error;
 
     fn encode(&mut self, item: bytes::Bytes, dst: &mut bytes::BytesMut) -> Result<(), Self::Error> {
-        self.0.encode(item, dst).map_err(tag_encode_error)
+        encode_and_tag(&mut self.0, item, dst)
     }
 }
 
@@ -951,22 +963,31 @@ where
             Poll::Ready(None) => {
                 // Must be session close
                 self.dead = true;
-                self.poll_close_substream(cx);
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
         }
     }
 
-    fn poll_close_substream(&mut self, cx: &mut Context) {
-        if let Poll::Ready(Err(e)) = Pin::new(&mut self.substream).poll_close(cx) {
-            match take_encode_error(e) {
-                Ok(encode_err) => {
-                    if self.pending_error.is_none() {
-                        self.pending_error = Some(encode_err);
+    fn poll_close_substream(&mut self, cx: &mut Context) -> Poll<()> {
+        loop {
+            match Pin::new(&mut self.substream).poll_close(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(())) => return Poll::Ready(()),
+                Poll::Ready(Err(e)) => match take_encode_error(e) {
+                    Ok(encode_err) => {
+                        if self.pending_error.is_none() {
+                            self.pending_error = Some(encode_err);
+                        }
+                        // `SplitSink::poll_close` returned the deferred encode error
+                        // before closing the underlying transport; loop to drive
+                        // actual transport shutdown now that the slot is empty.
                     }
-                }
-                Err(e) => log::trace!("sub stream poll shutdown err {}", e),
+                    Err(e) => {
+                        log::trace!("sub stream poll shutdown err {}", e);
+                        return Poll::Ready(());
+                    }
+                },
             }
         }
     }
@@ -991,9 +1012,15 @@ where
         }
     }
 
-    fn close_proto_stream(&mut self, cx: &mut Context) {
+    fn close_proto_stream(&mut self, cx: &mut Context) -> Poll<()> {
         self.event_receiver.close();
-        self.poll_close_substream(cx);
+        if !self.context.closed.load(Ordering::SeqCst) {
+            if self.poll_close_substream(cx).is_pending() {
+                return Poll::Pending;
+            }
+        } else {
+            let _ignore = self.poll_close_substream(cx);
+        }
         if let Some(error) = self.pending_error.take() {
             self.event_sender.push(ProtocolEvent::Error {
                 proto_id: self.proto_id,
@@ -1015,6 +1042,7 @@ where
         } else {
             self.output(cx);
         }
+        Poll::Ready(())
     }
 
     #[inline]
@@ -1039,7 +1067,9 @@ where
                 "Substream({}) finished, self.dead || self.context.closed.load(Ordering::SeqCst), head",
                 self.id
             );
-            self.close_proto_stream(cx);
+            if self.close_proto_stream(cx).is_pending() {
+                return Poll::Pending;
+            }
             return Poll::Ready(None);
         }
 
@@ -1049,7 +1079,9 @@ where
                 self.id, err
             );
             self.record_error(err);
-            self.close_proto_stream(cx);
+            if self.close_proto_stream(cx).is_pending() {
+                return Poll::Pending;
+            }
             return Poll::Ready(None);
         }
 
@@ -1065,7 +1097,9 @@ where
         let is_pending = self.recv_event(cx).is_pending();
 
         if self.dead || self.context.closed.load(Ordering::SeqCst) {
-            self.close_proto_stream(cx);
+            if self.close_proto_stream(cx).is_pending() {
+                return Poll::Pending;
+            }
             return Poll::Ready(None);
         }
 
@@ -1330,5 +1364,55 @@ mod tests {
         let err = codec.decode_eof(&mut remaining).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Other);
         assert_eq!(err.to_string(), "custom eof error");
+    }
+
+    #[test]
+    fn encode_failure_truncates_partial_output_buffer() {
+        use bytes::{Bytes, BytesMut};
+        use std::io::{self, ErrorKind};
+        use tokio_util::codec::{Decoder, Encoder};
+
+        struct PartialWriteFailCodec;
+
+        impl Decoder for PartialWriteFailCodec {
+            type Item = BytesMut;
+            type Error = io::Error;
+
+            fn decode(&mut self, _src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+                Ok(None)
+            }
+        }
+
+        impl Encoder<Bytes> for PartialWriteFailCodec {
+            type Error = io::Error;
+
+            fn encode(&mut self, _item: Bytes, dst: &mut BytesMut) -> Result<(), Self::Error> {
+                dst.extend_from_slice(b"prefix");
+                Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "failed mid-encode",
+                ))
+            }
+        }
+
+        for mut dst in [BytesMut::new(), BytesMut::from(&b"existing"[..])] {
+            let expected = dst.clone();
+
+            let mut substream_codec = super::SubstreamCodec(PartialWriteFailCodec);
+            let err = substream_codec
+                .encode(Bytes::from_static(b"x"), &mut dst)
+                .unwrap_err();
+            assert_eq!(dst, expected);
+            let unwrapped = super::take_encode_error(err).unwrap();
+            assert_eq!(unwrapped.kind(), ErrorKind::UnexpectedEof);
+
+            let mut tag_codec = super::EncodeTagCodec(PartialWriteFailCodec);
+            let err = tag_codec
+                .encode(Bytes::from_static(b"x"), &mut dst)
+                .unwrap_err();
+            assert_eq!(dst, expected);
+            let unwrapped = super::take_encode_error(err).unwrap();
+            assert_eq!(unwrapped.kind(), ErrorKind::UnexpectedEof);
+        }
     }
 }
