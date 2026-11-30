@@ -18,9 +18,27 @@ use tentacle::{
 };
 use tokio_util::codec::{Decoder, Encoder, LengthDelimitedCodec, length_delimited};
 
+#[derive(Debug)]
+struct CustomEncodeError;
+
+impl std::fmt::Display for CustomEncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("local encode failure")
+    }
+}
+
+impl std::error::Error for CustomEncodeError {}
+
+#[derive(Clone, Debug)]
+struct RecordedProtocolError {
+    proto_id: ProtocolId,
+    kind: ErrorKind,
+    is_custom_encode_error: bool,
+}
+
 #[derive(Clone, Default)]
 struct RecordedServiceEvents {
-    protocol_errors: Arc<Mutex<Vec<(SessionId, ProtocolId, ErrorKind)>>>,
+    protocol_errors: Arc<Mutex<Vec<RecordedProtocolError>>>,
     session_opened: Arc<AtomicBool>,
     session_closed: Arc<AtomicBool>,
 }
@@ -33,16 +51,20 @@ struct RecordingServiceHandle {
 impl ServiceHandle for RecordingServiceHandle {
     async fn handle_error(&mut self, _control: &mut ServiceContext, error: ServiceError) {
         if let ServiceError::ProtocolError {
-            id,
-            proto_id,
-            error,
+            proto_id, error, ..
         } = error
         {
+            let is_custom_encode_error =
+                error.get_ref().is_some_and(|e| e.is::<CustomEncodeError>());
             self.events
                 .protocol_errors
                 .lock()
                 .unwrap()
-                .push((id, proto_id, error.kind()));
+                .push(RecordedProtocolError {
+                    proto_id,
+                    kind: error.kind(),
+                    is_custom_encode_error,
+                });
         }
     }
 
@@ -143,6 +165,10 @@ impl Decoder for ObservingCodec {
         }
         res
     }
+
+    fn decode_eof(&mut self, buf: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        self.inner.decode_eof(buf)
+    }
 }
 
 impl Encoder<Bytes> for ObservingCodec {
@@ -153,7 +179,8 @@ impl Encoder<Bytes> for ObservingCodec {
     }
 }
 
-/// Codec whose `Encoder::encode` returns `ErrorKind::UnexpectedEof` on a trigger payload.
+/// Codec whose `Encoder::encode` returns `ErrorKind::UnexpectedEof` wrapping
+/// `CustomEncodeError` on a trigger payload.
 struct FailOnEncodeCodec {
     inner: LengthDelimitedCodec,
     trigger: &'static [u8],
@@ -174,7 +201,7 @@ impl Encoder<Bytes> for FailOnEncodeCodec {
 
     fn encode(&mut self, item: Bytes, dst: &mut BytesMut) -> Result<(), Self::Error> {
         if item.as_ref() == self.trigger {
-            Err(io::Error::new(self.error_kind, "local encode failure"))
+            Err(io::Error::new(self.error_kind, CustomEncodeError))
         } else {
             self.inner.encode(item, dst)
         }
@@ -332,8 +359,8 @@ fn run_protocol_error_delivery_test(secio: bool) {
 
         let errors = server_events.protocol_errors.lock().unwrap().clone();
         assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].1, proto_id);
-        assert_eq!(errors[0].2, ErrorKind::InvalidData);
+        assert_eq!(errors[0].proto_id, proto_id);
+        assert_eq!(errors[0].kind, ErrorKind::InvalidData);
         assert_eq!(server_state.received.load(Ordering::SeqCst), 1);
         assert_eq!(
             server_state.disconnected.load(Ordering::SeqCst),
@@ -440,8 +467,8 @@ fn run_before_receive_error_test(error_kind: ErrorKind) {
 
         let errors = server_events.protocol_errors.lock().unwrap().clone();
         assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].1, proto_id);
-        assert_eq!(errors[0].2, error_kind);
+        assert_eq!(errors[0].proto_id, proto_id);
+        assert_eq!(errors[0].kind, error_kind);
         assert_eq!(server_state.received.load(Ordering::SeqCst), 0);
         assert_eq!(server_state.disconnected.load(Ordering::SeqCst), 1);
 
@@ -542,8 +569,12 @@ fn test_encode_unexpected_eof_delivered_on_substream() {
 
         let errors = client_events.protocol_errors.lock().unwrap().clone();
         assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].1, proto_id);
-        assert_eq!(errors[0].2, ErrorKind::UnexpectedEof);
+        assert_eq!(errors[0].proto_id, proto_id);
+        assert_eq!(errors[0].kind, ErrorKind::UnexpectedEof);
+        assert!(
+            errors[0].is_custom_encode_error,
+            "original inner encode error type must be preserved verbatim"
+        );
         assert_eq!(server_state.received.load(Ordering::SeqCst), 0);
 
         server_task.abort();
@@ -653,8 +684,12 @@ fn test_encode_unexpected_eof_delivered_on_substream_write_part() {
 
         let errors = client_events.protocol_errors.lock().unwrap().clone();
         assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].1, proto_id);
-        assert_eq!(errors[0].2, ErrorKind::UnexpectedEof);
+        assert_eq!(errors[0].proto_id, proto_id);
+        assert_eq!(errors[0].kind, ErrorKind::UnexpectedEof);
+        assert!(
+            errors[0].is_custom_encode_error,
+            "original inner encode error type must be preserved verbatim"
+        );
         assert_eq!(server_state.received.load(Ordering::SeqCst), 0);
 
         server_task.abort();
@@ -783,8 +818,8 @@ fn test_custom_decode_eof_other_error_propagates() {
 
         let errors = server_events.protocol_errors.lock().unwrap().clone();
         assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].1, proto_1);
-        assert_eq!(errors[0].2, ErrorKind::Other);
+        assert_eq!(errors[0].proto_id, proto_1);
+        assert_eq!(errors[0].kind, ErrorKind::Other);
 
         server_task.abort();
         client_task.abort();

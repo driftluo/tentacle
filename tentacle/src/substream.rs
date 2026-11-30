@@ -951,12 +951,23 @@ where
             Poll::Ready(None) => {
                 // Must be session close
                 self.dead = true;
-                if let Poll::Ready(Err(e)) = Pin::new(&mut self.substream).poll_close(cx) {
-                    log::trace!("sub stream poll shutdown err {}", e)
-                }
+                self.poll_close_substream(cx);
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn poll_close_substream(&mut self, cx: &mut Context) {
+        if let Poll::Ready(Err(e)) = Pin::new(&mut self.substream).poll_close(cx) {
+            match take_encode_error(e) {
+                Ok(encode_err) => {
+                    if self.pending_error.is_none() {
+                        self.pending_error = Some(encode_err);
+                    }
+                }
+                Err(e) => log::trace!("sub stream poll shutdown err {}", e),
+            }
         }
     }
 
@@ -982,9 +993,7 @@ where
 
     fn close_proto_stream(&mut self, cx: &mut Context) {
         self.event_receiver.close();
-        if let Poll::Ready(Err(e)) = Pin::new(&mut self.substream).poll_close(cx) {
-            log::trace!("sub stream poll shutdown err {}", e)
-        }
+        self.poll_close_substream(cx);
         if let Some(error) = self.pending_error.take() {
             self.event_sender.push(ProtocolEvent::Error {
                 proto_id: self.proto_id,
