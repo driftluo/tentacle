@@ -160,12 +160,12 @@ where
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match self.socket.poll_ready_unpin(cx) {
+        match SinkExt::<Bytes>::poll_ready_unpin(&mut self.socket, cx) {
             Poll::Ready(Ok(_)) => {
                 trace!("poll_write buf.len={}", buf.len());
                 let frame = self.encode_buffer(buf);
-                self.socket.start_send_unpin(frame)?;
-                let _ignore = self.socket.poll_flush_unpin(cx)?;
+                SinkExt::<Bytes>::start_send_unpin(&mut self.socket, frame)?;
+                let _ignore = SinkExt::<Bytes>::poll_flush_unpin(&mut self.socket, cx)?;
                 Poll::Ready(Ok(buf.len()))
             }
             Poll::Pending => Poll::Pending,
@@ -174,11 +174,11 @@ where
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
-        self.socket.poll_flush_unpin(cx)
+        SinkExt::<Bytes>::poll_flush_unpin(&mut self.socket, cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
-        self.socket.poll_close_unpin(cx)
+        SinkExt::<Bytes>::poll_close_unpin(&mut self.socket, cx)
     }
 }
 
