@@ -11,7 +11,9 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio_util::codec::{Framed, length_delimited::LengthDelimitedCodec};
+use tokio_util::codec::{
+    Decoder, Encoder, Framed, FramedParts, length_delimited::LengthDelimitedCodec,
+};
 
 use crate::{
     ProtocolId, StreamId,
@@ -136,6 +138,135 @@ fn write_buf_over_threshold(
     write_buf_len > send_event_size || high_write_buf_len > send_event_size
 }
 
+/// Internal wrapper attached to `io::Error` produced by `Encoder::encode`.
+///
+/// `futures::stream::SplitSink` (used by `SubstreamWritePart`) buffers the item
+/// in `start_send` and defers calling the inner `Framed::start_send` /
+/// `Encoder::encode` until `poll_ready` or `poll_flush`. Tagging encode errors
+/// at the codec boundary lets both `Substream` and `SubstreamWritePart` tell
+/// local encoding failures apart from transport I/O errors without losing the
+/// original `io::Error`.
+#[derive(Debug)]
+struct EncodeError(io::Error);
+
+impl std::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for EncodeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+fn tag_encode_error(err: io::Error) -> io::Error {
+    io::Error::new(err.kind(), EncodeError(err))
+}
+
+fn encode_and_tag<U: Codec>(
+    codec: &mut U,
+    item: bytes::Bytes,
+    dst: &mut bytes::BytesMut,
+) -> Result<(), io::Error> {
+    let original_len = dst.len();
+    codec.encode(item, dst).map_err(|err| {
+        dst.truncate(original_len);
+        tag_encode_error(err)
+    })
+}
+
+fn take_encode_error(err: io::Error) -> Result<io::Error, io::Error> {
+    if err.get_ref().is_some_and(|e| e.is::<EncodeError>()) {
+        let inner = err
+            .into_inner()
+            .and_then(|e| e.downcast::<EncodeError>().ok())
+            .expect("EncodeError type checked above");
+        Ok(inner.0)
+    } else {
+        Err(err)
+    }
+}
+
+#[inline]
+fn is_ignorable_close_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::NotConnected
+            | ErrorKind::UnexpectedEof
+    )
+}
+
+/// Codec wrapper for `ProtocolSpawn` streams (`SubstreamWritePart` + `SubstreamReadPart`)
+/// that tags `Encoder::encode` failures with `EncodeError` while forwarding
+/// `Decoder::decode` and `Decoder::decode_eof` verbatim.
+pub(crate) struct EncodeTagCodec<U>(pub(crate) U);
+
+impl<U: Codec> Decoder for EncodeTagCodec<U> {
+    type Item = bytes::BytesMut;
+    type Error = io::Error;
+
+    fn decode(&mut self, src: &mut bytes::BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        self.0.decode(src)
+    }
+
+    fn decode_eof(&mut self, buf: &mut bytes::BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        self.0.decode_eof(buf)
+    }
+}
+
+impl<U: Codec> Encoder<bytes::Bytes> for EncodeTagCodec<U> {
+    type Error = io::Error;
+
+    fn encode(&mut self, item: bytes::Bytes, dst: &mut bytes::BytesMut) -> Result<(), Self::Error> {
+        encode_and_tag(&mut self.0, item, dst)
+    }
+}
+
+/// Wraps a protocol codec so `tokio_util::codec::Decoder`'s default truncated-EOF
+/// error (`ErrorKind::Other("bytes remaining on stream")` with unconsumed bytes
+/// remaining) maps to `ErrorKind::UnexpectedEof` and is filtered alongside normal
+/// disconnect errors, while genuine decode errors (e.g. `ErrorKind::InvalidData`),
+/// custom `decode_eof` `ErrorKind::Other` errors, and local `Encoder::encode`
+/// errors still propagate verbatim.
+pub(crate) struct SubstreamCodec<U>(U);
+
+impl<U: Codec> Decoder for SubstreamCodec<U> {
+    type Item = bytes::BytesMut;
+    type Error = io::Error;
+
+    fn decode(&mut self, src: &mut bytes::BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        self.0.decode(src)
+    }
+
+    fn decode_eof(&mut self, buf: &mut bytes::BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+        match self.0.decode_eof(buf) {
+            Err(err)
+                if err.kind() == ErrorKind::Other
+                    && !buf.is_empty()
+                    && err
+                        .get_ref()
+                        .is_some_and(|e| e.to_string() == "bytes remaining on stream") =>
+            {
+                Err(io::Error::new(ErrorKind::UnexpectedEof, err))
+            }
+            other => other,
+        }
+    }
+}
+
+impl<U: Codec> Encoder<bytes::Bytes> for SubstreamCodec<U> {
+    type Error = io::Error;
+
+    fn encode(&mut self, item: bytes::Bytes, dst: &mut bytes::BytesMut) -> Result<(), Self::Error> {
+        encode_and_tag(&mut self.0, item, dst)
+    }
+}
+
 /// Each custom protocol in a session corresponds to a sub stream
 /// Can be seen as the route of each protocol
 pub(crate) struct Substream<U> {
@@ -152,6 +283,7 @@ pub(crate) struct Substream<U> {
     write_buf: VecDeque<bytes::Bytes>,
     dead: bool,
     keep_buffer: bool,
+    pending_error: Option<io::Error>,
 
     /// Send event to session
     event_sender: Buffer<ProtocolEvent>,
@@ -263,6 +395,12 @@ where
         if !self.keep_buffer {
             self.event_sender.clear()
         }
+        if let Some(error) = self.pending_error.take() {
+            self.event_sender.push(ProtocolEvent::Error {
+                proto_id: self.proto_id,
+                error,
+            });
+        }
 
         if let Some(ref mut service_proto_sender) = self.service_proto_sender {
             let (mut sender, mut events) = service_proto_sender.take();
@@ -308,22 +446,27 @@ where
         }
     }
 
-    /// When send or receive message error, output error and close stream
-    fn error_close(&mut self, cx: &mut Context, error: io::Error) {
-        self.dead = true;
-        match error.kind() {
-            ErrorKind::BrokenPipe
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::ConnectionReset
-            | ErrorKind::NotConnected
-            | ErrorKind::UnexpectedEof => return,
-            _ => (),
+    /// Record a stream error so `close_proto_stream` emits `ProtocolEvent::Error`
+    /// (unless it is a benign transport disconnect error) before `ProtocolEvent::Close`.
+    /// Tagged `EncodeError` values are unwrapped and always preserved verbatim.
+    fn record_error(&mut self, error: io::Error) {
+        match take_encode_error(error) {
+            Ok(encode_err) => self.record_fatal_error(encode_err),
+            Err(io_err) => {
+                self.dead = true;
+                if !is_ignorable_close_error(&io_err) && self.pending_error.is_none() {
+                    self.pending_error = Some(io_err);
+                }
+            }
         }
-        self.event_sender.push(ProtocolEvent::Error {
-            proto_id: self.proto_id,
-            error,
-        });
-        self.close_proto_stream(cx);
+    }
+
+    /// Record a local codec or hook error verbatim without transport-disconnect filtering.
+    fn record_fatal_error(&mut self, error: io::Error) {
+        self.dead = true;
+        if self.pending_error.is_none() {
+            self.pending_error = Some(error);
+        }
     }
 
     /// Handling commands send by session
@@ -340,14 +483,7 @@ where
                         "protocol [{}] close because of extern network",
                         self.proto_id
                     );
-                    self.output_event(
-                        cx,
-                        ProtocolEvent::Error {
-                            proto_id: self.proto_id,
-                            error: err,
-                        },
-                    );
-                    self.dead = true;
+                    self.record_error(err);
                 }
             }
             ProtocolEvent::Close { .. } => {
@@ -377,13 +513,6 @@ where
         if self.dead {
             self.output(cx);
         }
-    }
-
-    /// Send event to user
-    #[inline]
-    fn output_event(&mut self, cx: &mut Context, event: ProtocolEvent) {
-        self.event_sender.push(event);
-        self.output(cx);
     }
 
     #[inline]
@@ -451,7 +580,7 @@ where
                     Some(ref function) => match function(data) {
                         Ok(data) => data,
                         Err(err) => {
-                            self.error_close(cx, err);
+                            self.record_fatal_error(err);
                             return Poll::Ready(None);
                         }
                     },
@@ -481,7 +610,7 @@ where
             Poll::Pending => Poll::Pending,
             Poll::Ready(Some(Err(err))) => {
                 debug!("sub stream codec error: {:?}", err);
-                self.error_close(cx, err);
+                self.record_error(err);
                 Poll::Ready(None)
             }
         }
@@ -510,10 +639,7 @@ where
         {
             self.output(cx);
 
-            match self.send_data(cx) {
-                Ok(()) => Ok(()),
-                Err(err) => Err(err),
-            }
+            self.send_data(cx)
         } else {
             Ok(())
         }
@@ -542,7 +668,8 @@ where
                 "Substream({}) finished with flush error: {:?}",
                 self.id, err
             );
-            self.error_close(cx, err);
+            self.record_error(err);
+            self.close_proto_stream(cx);
             return Poll::Ready(None);
         }
 
@@ -558,6 +685,11 @@ where
         let mut is_pending = self.recv_frame(cx).is_pending();
 
         is_pending &= self.recv_event(cx).is_pending();
+
+        if self.dead || self.context.closed.load(Ordering::SeqCst) {
+            self.close_proto_stream(cx);
+            return Poll::Ready(None);
+        }
 
         if is_pending {
             Poll::Pending
@@ -640,10 +772,16 @@ impl SubstreamBuilder {
         self
     }
 
-    pub fn build<U>(self, substream: Framed<SubstreamInner, U>) -> Substream<U>
+    pub fn build<U>(self, substream: Framed<SubstreamInner, U>) -> Substream<SubstreamCodec<U>>
     where
         U: Codec,
     {
+        let raw_part = substream.into_parts();
+        let mut part = FramedParts::new(raw_part.io, SubstreamCodec(raw_part.codec));
+        part.read_buf = raw_part.read_buf;
+        part.write_buf = raw_part.write_buf;
+        let substream = Framed::from_parts(part);
+
         Substream {
             substream,
             id: self.id,
@@ -656,6 +794,7 @@ impl SubstreamBuilder {
             write_buf: VecDeque::new(),
             dead: false,
             keep_buffer: self.keep_buffer,
+            pending_error: None,
 
             event_sender: Buffer::new(self.event_sender),
             event_receiver: self.event_receiver,
@@ -675,6 +814,7 @@ pub(crate) struct SubstreamWritePart<U> {
     proto_id: ProtocolId,
 
     dead: bool,
+    error_recorded: bool,
     config: SessionConfig,
 
     /// The buffer will be prioritized for send to underlying network
@@ -771,10 +911,7 @@ where
         {
             self.output(cx);
 
-            match self.send_data(cx) {
-                Ok(()) => Ok(()),
-                Err(err) => Err(err),
-            }
+            self.send_data(cx)
         } else {
             Ok(())
         }
@@ -794,14 +931,7 @@ where
                         "protocol [{}] close because of extern network",
                         self.proto_id
                     );
-                    self.output_event(
-                        cx,
-                        ProtocolEvent::Error {
-                            proto_id: self.proto_id,
-                            error: err,
-                        },
-                    );
-                    self.dead = true;
+                    self.record_error(err);
                 }
             }
             ProtocolEvent::Close { .. } => {
@@ -833,37 +963,69 @@ where
             Poll::Ready(None) => {
                 // Must be session close
                 self.dead = true;
-                if let Poll::Ready(Err(e)) = Pin::new(&mut self.substream).poll_close(cx) {
-                    log::trace!("sub stream poll shutdown err {}", e)
-                }
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
         }
     }
 
-    /// When send or receive message error, output error and close stream
-    fn error_close(&mut self, cx: &mut Context, error: io::Error) {
-        self.dead = true;
-        match error.kind() {
-            ErrorKind::BrokenPipe
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::ConnectionReset
-            | ErrorKind::NotConnected
-            | ErrorKind::UnexpectedEof => return,
-            _ => (),
+    fn queue_error(&mut self, error: io::Error) {
+        if !self.error_recorded {
+            self.error_recorded = true;
+            self.event_sender.push(ProtocolEvent::Error {
+                proto_id: self.proto_id,
+                error,
+            });
         }
-        self.event_sender.push(ProtocolEvent::Error {
-            proto_id: self.proto_id,
-            error,
-        });
-        self.close_proto_stream(cx);
     }
 
-    fn close_proto_stream(&mut self, cx: &mut Context) {
+    fn poll_close_substream(&mut self, cx: &mut Context) -> Poll<()> {
+        loop {
+            match Pin::new(&mut self.substream).poll_close(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(())) => return Poll::Ready(()),
+                Poll::Ready(Err(e)) => match take_encode_error(e) {
+                    Ok(encode_err) => {
+                        self.queue_error(encode_err);
+                        // `SplitSink::poll_close` returned the deferred encode error
+                        // before closing the underlying transport; loop to drive
+                        // actual transport shutdown now that the slot is empty.
+                    }
+                    Err(e) => {
+                        log::trace!("sub stream poll shutdown err {}", e);
+                        return Poll::Ready(());
+                    }
+                },
+            }
+        }
+    }
+
+    /// Record a stream error so `ProtocolEvent::Error` is queued immediately
+    /// (unless it is a benign transport disconnect error) before `ProtocolEvent::Close`.
+    /// Tagged `EncodeError` values are unwrapped and always preserved verbatim.
+    fn record_error(&mut self, error: io::Error) {
+        self.dead = true;
+        match take_encode_error(error) {
+            Ok(encode_err) => self.queue_error(encode_err),
+            Err(io_err) => {
+                if !is_ignorable_close_error(&io_err) {
+                    self.queue_error(io_err);
+                }
+            }
+        }
+    }
+
+    fn close_proto_stream(&mut self, cx: &mut Context) -> Poll<()> {
         self.event_receiver.close();
-        if let Poll::Ready(Err(e)) = Pin::new(&mut self.substream).poll_close(cx) {
-            log::trace!("sub stream poll shutdown err {}", e)
+        if !self.context.closed.load(Ordering::SeqCst) {
+            if self.poll_close_substream(cx).is_pending() {
+                if !self.event_sender.is_empty() {
+                    self.output(cx);
+                }
+                return Poll::Pending;
+            }
+        } else {
+            let _ignore = self.poll_close_substream(cx);
         }
         if !self.context.closed.load(Ordering::SeqCst) {
             let (mut sender, mut events) = self.event_sender.take();
@@ -880,13 +1042,7 @@ where
         } else {
             self.output(cx);
         }
-    }
-
-    /// Send event to user
-    #[inline]
-    fn output_event(&mut self, cx: &mut Context, event: ProtocolEvent) {
-        self.event_sender.push(event);
-        self.output(cx);
+        Poll::Ready(())
     }
 
     #[inline]
@@ -911,7 +1067,9 @@ where
                 "Substream({}) finished, self.dead || self.context.closed.load(Ordering::SeqCst), head",
                 self.id
             );
-            self.close_proto_stream(cx);
+            if self.close_proto_stream(cx).is_pending() {
+                return Poll::Pending;
+            }
             return Poll::Ready(None);
         }
 
@@ -920,7 +1078,10 @@ where
                 "Substream({}) finished with flush error: {:?}",
                 self.id, err
             );
-            self.error_close(cx, err);
+            self.record_error(err);
+            if self.close_proto_stream(cx).is_pending() {
+                return Poll::Pending;
+            }
             return Poll::Ready(None);
         }
 
@@ -934,6 +1095,13 @@ where
         futures::ready!(crate::runtime::poll_proceed(cx));
 
         let is_pending = self.recv_event(cx).is_pending();
+
+        if self.dead || self.context.closed.load(Ordering::SeqCst) {
+            if self.close_proto_stream(cx).is_pending() {
+                return Poll::Pending;
+            }
+            return Poll::Ready(None);
+        }
 
         if is_pending {
             Poll::Pending
@@ -1064,6 +1232,7 @@ impl SubstreamWritePartBuilder {
 
             write_buf: VecDeque::new(),
             dead: false,
+            error_recorded: false,
 
             event_sender: Buffer::new(self.event_sender),
             event_receiver: self.event_receiver,
@@ -1111,5 +1280,349 @@ mod tests {
     #[test]
     fn write_buf_over_threshold_blocks_when_both_full() {
         assert!(write_buf_over_threshold(5, 5, 1));
+    }
+
+    #[test]
+    fn substream_codec_maps_truncated_eof_to_unexpected_eof() {
+        use bytes::BytesMut;
+        use std::io::ErrorKind;
+        use tokio_util::codec::{Decoder, length_delimited};
+
+        let mut codec = super::SubstreamCodec(
+            length_delimited::Builder::new()
+                .max_frame_length(64)
+                .new_codec(),
+        );
+
+        // Clean EOF on empty buffer returns Ok(None).
+        let mut empty = BytesMut::new();
+        assert_eq!(codec.decode_eof(&mut empty).unwrap(), None);
+
+        // Complete valid frame at EOF is still decoded.
+        let mut complete = BytesMut::from(&[0u8, 0, 0, 2, b'o', b'k'][..]);
+        assert_eq!(
+            codec.decode_eof(&mut complete).unwrap().as_deref(),
+            Some(&b"ok"[..])
+        );
+        assert_eq!(codec.decode_eof(&mut complete).unwrap(), None);
+
+        // Truncated frame at EOF maps `ErrorKind::Other` to `ErrorKind::UnexpectedEof`.
+        let mut truncated = BytesMut::from(&[0u8, 0, 0, 32, 1, 2, 3][..]);
+        let err = codec.decode_eof(&mut truncated).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+
+        // Oversized frame header at EOF still surfaces `ErrorKind::InvalidData`.
+        let mut fresh_codec = super::SubstreamCodec(
+            length_delimited::Builder::new()
+                .max_frame_length(64)
+                .new_codec(),
+        );
+        let mut oversized = BytesMut::from(&[0u8, 0, 1, 0, 1, 2, 3, 4][..]);
+        let err = fresh_codec.decode_eof(&mut oversized).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn substream_codec_preserves_custom_other_error_at_eof() {
+        use bytes::{Bytes, BytesMut};
+        use std::io::{self, ErrorKind};
+        use tokio_util::codec::{Decoder, Encoder};
+
+        struct CustomEofOtherCodec;
+
+        impl Decoder for CustomEofOtherCodec {
+            type Item = BytesMut;
+            type Error = io::Error;
+
+            fn decode(&mut self, _src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+                Ok(None)
+            }
+
+            fn decode_eof(
+                &mut self,
+                buf: &mut BytesMut,
+            ) -> Result<Option<Self::Item>, Self::Error> {
+                if !buf.is_empty() {
+                    Err(io::Error::other("custom eof error"))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+
+        impl Encoder<Bytes> for CustomEofOtherCodec {
+            type Error = io::Error;
+
+            fn encode(&mut self, item: Bytes, dst: &mut BytesMut) -> Result<(), Self::Error> {
+                dst.extend_from_slice(&item);
+                Ok(())
+            }
+        }
+
+        let mut codec = super::SubstreamCodec(CustomEofOtherCodec);
+        let mut remaining = BytesMut::from(&b"leftover"[..]);
+        let err = codec.decode_eof(&mut remaining).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Other);
+        assert_eq!(err.to_string(), "custom eof error");
+    }
+
+    #[test]
+    fn encode_failure_truncates_partial_output_buffer() {
+        use bytes::{Bytes, BytesMut};
+        use std::io::{self, ErrorKind};
+        use tokio_util::codec::{Decoder, Encoder};
+
+        struct PartialWriteFailCodec;
+
+        impl Decoder for PartialWriteFailCodec {
+            type Item = BytesMut;
+            type Error = io::Error;
+
+            fn decode(&mut self, _src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+                Ok(None)
+            }
+        }
+
+        impl Encoder<Bytes> for PartialWriteFailCodec {
+            type Error = io::Error;
+
+            fn encode(&mut self, _item: Bytes, dst: &mut BytesMut) -> Result<(), Self::Error> {
+                dst.extend_from_slice(b"prefix");
+                Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "failed mid-encode",
+                ))
+            }
+        }
+
+        for mut dst in [BytesMut::new(), BytesMut::from(&b"existing"[..])] {
+            let expected = dst.clone();
+
+            let mut substream_codec = super::SubstreamCodec(PartialWriteFailCodec);
+            let err = substream_codec
+                .encode(Bytes::from_static(b"x"), &mut dst)
+                .unwrap_err();
+            assert_eq!(dst, expected);
+            let unwrapped = super::take_encode_error(err).unwrap();
+            assert_eq!(unwrapped.kind(), ErrorKind::UnexpectedEof);
+
+            let mut tag_codec = super::EncodeTagCodec(PartialWriteFailCodec);
+            let err = tag_codec
+                .encode(Bytes::from_static(b"x"), &mut dst)
+                .unwrap_err();
+            assert_eq!(dst, expected);
+            let unwrapped = super::take_encode_error(err).unwrap();
+            assert_eq!(unwrapped.kind(), ErrorKind::UnexpectedEof);
+        }
+    }
+
+    #[tokio::test]
+    async fn substream_write_part_delivers_encode_error_while_poll_close_is_pending() {
+        use bytes::{Bytes, BytesMut};
+        use futures::{SinkExt, StreamExt, channel::mpsc};
+        use std::{
+            fmt,
+            io::{self, ErrorKind},
+            sync::{
+                Arc,
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+        use tokio::io::{AsyncReadExt, duplex};
+        use tokio_util::codec::{Decoder, Encoder, Framed, LengthDelimitedCodec};
+
+        use super::{EncodeTagCodec, ProtocolEvent, SubstreamInner, SubstreamWritePartBuilder};
+        use crate::{
+            ProtocolId, SessionId,
+            channel::mpsc as priority_mpsc,
+            context::SessionContext,
+            service::{SessionType, config::SessionConfig},
+        };
+
+        #[derive(Debug)]
+        struct TestEncodeMarker;
+
+        impl fmt::Display for TestEncodeMarker {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("test encode failure")
+            }
+        }
+
+        impl std::error::Error for TestEncodeMarker {}
+
+        struct TriggerFailCodec {
+            inner: LengthDelimitedCodec,
+        }
+
+        impl Decoder for TriggerFailCodec {
+            type Item = BytesMut;
+            type Error = io::Error;
+
+            fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
+                self.inner.decode(src)
+            }
+        }
+
+        impl Encoder<Bytes> for TriggerFailCodec {
+            type Error = io::Error;
+
+            fn encode(&mut self, item: Bytes, dst: &mut BytesMut) -> Result<(), Self::Error> {
+                if item.as_ref() == b"boom" {
+                    dst.extend_from_slice(b"prefix");
+                    Err(io::Error::new(ErrorKind::UnexpectedEof, TestEncodeMarker))
+                } else {
+                    self.inner.encode(item, dst)
+                }
+            }
+        }
+
+        let (client_io, server_io) = duplex(512 * 1024);
+        let mut client_yamux = yamux::Session::new_client(client_io, yamux::Config::default());
+        let mut server_yamux = yamux::Session::new_server(server_io, yamux::Config::default());
+
+        let client_stream = client_yamux.open_stream().unwrap();
+        let client_yamux_task =
+            tokio::spawn(async move { while let Some(Ok(_)) = client_yamux.next().await {} });
+        let (server_stream_tx, server_stream_rx) = futures::channel::oneshot::channel();
+        let server_yamux_task = tokio::spawn(async move {
+            let mut server_stream_tx = Some(server_stream_tx);
+            while let Some(Ok(stream)) = server_yamux.next().await {
+                if let Some(tx) = server_stream_tx.take() {
+                    let _ignore = tx.send(stream);
+                }
+            }
+        });
+
+        let proto_id = ProtocolId::new(1);
+        let (event_tx, mut event_rx) = mpsc::channel(16);
+        let (mut proto_tx, proto_rx) = priority_mpsc::channel(16);
+        let closed = Arc::new(AtomicBool::new(false));
+        let context = Arc::new(SessionContext::new(
+            SessionId::new(1),
+            "/ip4/127.0.0.1/tcp/1".parse().unwrap(),
+            SessionType::Outbound,
+            None,
+            Arc::clone(&closed),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+
+        let framed = Framed::new(
+            SubstreamInner::Yamux(client_stream),
+            EncodeTagCodec(TriggerFailCodec {
+                inner: LengthDelimitedCodec::new(),
+            }),
+        );
+        let (write_half, mut read_half) = framed.split();
+        let read_half_task =
+            tokio::spawn(async move { while let Some(Ok(_)) = read_half.next().await {} });
+        let mut write_part = SubstreamWritePartBuilder::new(event_tx, proto_rx, context)
+            .proto_id(proto_id)
+            .stream_id(1)
+            .config(SessionConfig::default())
+            .build(write_half);
+
+        let writer_done = Arc::new(AtomicBool::new(false));
+        let writer_done_flag = Arc::clone(&writer_done);
+        let writer_task = tokio::spawn(async move {
+            while write_part.next().await.is_some() {}
+            writer_done_flag.store(true, Ordering::SeqCst);
+        });
+
+        // 1. Fill yamux's 256 KiB stream window completely, then queue a small valid
+        // frame (100 B + 4 B header < 8 KiB backpressure boundary) so it remains in
+        // `Framed`'s write buffer while yamux window is 0.
+        let window_fill = Bytes::from(vec![0x11; 256 * 1024 - 4]);
+        let small_valid = Bytes::from(vec![0x22; 100]);
+        proto_tx
+            .send(ProtocolEvent::Message { data: window_fill })
+            .await
+            .unwrap();
+        let mut server_stream = tokio::time::timeout(Duration::from_secs(5), server_stream_rx)
+            .await
+            .expect("server yamux stream accepted")
+            .unwrap();
+        proto_tx
+            .send(ProtocolEvent::Message { data: small_valid })
+            .await
+            .unwrap();
+
+        // 2. Trigger local encode error. `poll_close` will return `Pending` while
+        // trying to flush the buffered 104-byte valid frame into the full yamux window,
+        // yet `ProtocolEvent::Error` must be delivered immediately while close is pending.
+        proto_tx
+            .send(ProtocolEvent::Message {
+                data: Bytes::from_static(b"boom"),
+            })
+            .await
+            .unwrap();
+
+        let first_event = tokio::time::timeout(Duration::from_secs(5), event_rx.next())
+            .await
+            .expect("ProtocolEvent::Error must be delivered while poll_close is pending")
+            .expect("event_rx still open");
+        match first_event {
+            ProtocolEvent::Error {
+                proto_id: pid,
+                error,
+            } => {
+                assert_eq!(pid, proto_id);
+                assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+                assert!(
+                    error.get_ref().is_some_and(|e| e.is::<TestEncodeMarker>()),
+                    "original inner encode error type must be preserved"
+                );
+            }
+            other => panic!("expected ProtocolEvent::Error, got {other:?}"),
+        }
+        assert!(
+            !writer_done.load(Ordering::SeqCst),
+            "writer should still be pending on transport close while yamux window is full"
+        );
+        assert!(
+            event_rx.try_recv().is_err(),
+            "no Close or duplicate Error should arrive before transport close completes"
+        );
+
+        // 3. Drain the server yamux stream so window updates unblock `poll_close`.
+        let mut received = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            server_stream.read_to_end(&mut received),
+        )
+        .await
+        .expect("server stream should observe EOF once writer finishes close")
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), writer_task)
+            .await
+            .expect("writer task should exit after close completes")
+            .unwrap();
+        assert!(writer_done.load(Ordering::SeqCst));
+
+        // 4. After the writer exits, only `ProtocolEvent::Close` follows (still 1 error total).
+        let second_event = tokio::time::timeout(Duration::from_secs(5), event_rx.next())
+            .await
+            .expect("ProtocolEvent::Close expected after writer exits")
+            .expect("Close event");
+        assert!(
+            matches!(second_event, ProtocolEvent::Close { proto_id: pid, .. } if pid == proto_id),
+            "expected ProtocolEvent::Close, got {second_event:?}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), event_rx.next())
+                .await
+                .unwrap()
+                .is_none(),
+            "no duplicate Error or extra events after Close"
+        );
+        assert_eq!(
+            received.len(),
+            256 * 1024 + 104,
+            "buffered valid frames must flush intact with zero bytes from failed encode"
+        );
+
+        read_half_task.abort();
+        client_yamux_task.abort();
+        server_yamux_task.abort();
     }
 }
