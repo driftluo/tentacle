@@ -36,22 +36,45 @@ use crate::{
 use timer::{Interval, interval};
 
 const BUF_SHRINK_THRESHOLD: usize = u8::MAX as usize;
-/// Upper bound on queued outbound frames before inbound reading is paused.
+/// Upper bound on queued inbound-triggered reply frames (such as rejected
+/// inbound `Syn` `Ack|Rst`, `local_go_away` `Rst`, and `Ping(ACK)`) before
+/// inbound reading is paused.
 ///
-/// Inbound `Ping(SYN)` frames (and rejected inbound `Syn` stream opens) make
-/// the session queue a reply frame in `write_pending_frames`. A remote peer
-/// that stops reading our replies keeps the outbound sink `Pending`, so those
-/// replies accumulate. Nothing on the read side was bounded by the write
-/// side, so the queue could grow without limit (remote memory-exhaustion DoS).
+/// Counting only inbound-triggered replies — rather than the entire shared
+/// `write_pending_frames` queue — prevents legitimate bidirectional substream
+/// data bursts (drained via `recv_events`) from pausing `recv_frames` and
+/// mutually deadlocking healthy peers. Reading resumes automatically once the
+/// sink drains (`send_all`/`poll_complete` have registered the task waker), and
+/// a peer that never drains the queue is still torn down by
+/// `connection_write_timeout`.
+const MAX_PENDING_INBOUND_REPLIES: usize = 256;
+/// Upper bound on queued `Ping(ACK)` replies under outbound back-pressure.
 ///
-/// Pausing `recv_frames` once the outbound queue reaches this many frames
-/// applies back-pressure to the socket: the peer's own send blocks, so it can
-/// no longer drive unbounded growth. Reading resumes automatically once the
-/// sink drains (`send_all`/`poll_complete` have registered the task waker). A
-/// peer that never drains the queue is still torn down by the existing
-/// write-stall timeout (`connection_write_timeout`).
-const MAX_WRITE_PENDING_FRAMES: usize = 4096;
+/// `Ping(ACK)` frames carry no stream state, and a healthy peer has at most a
+/// handful of keepalive pings in flight at once. Once this many `Ping(ACK)`
+/// replies are already queued, additional inbound `Ping(SYN)` frames coalesce
+/// into `coalesced_ping_ack` (preserving the newest ping id) rather than
+/// growing `write_pending_frames` or stalling `recv_frames`.
+const MAX_PENDING_PING_ACKS: usize = 64;
 const TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum OutboundFrameKind {
+    /// Locally initiated traffic (substream frames, local keepalive Ping(SYN),
+    /// GoAway). Never pauses `recv_frames`.
+    Local,
+    /// Inbound-triggered `Ping(ACK)` reply.
+    PingAck,
+    /// Other inbound-triggered replies (rejected `Syn` `Ack|Rst`,
+    /// `local_go_away` `Rst`).
+    InboundReply,
+}
+
+#[derive(Debug)]
+struct PendingFrame {
+    frame: Frame,
+    kind: OutboundFrameKind,
+}
 
 /// The session
 pub struct Session<T> {
@@ -86,7 +109,16 @@ pub struct Session<T> {
     // The StreamHandle not yet been polled
     pending_streams: VecDeque<StreamHandle>,
     // The buffer which will send to underlying network
-    write_pending_frames: VecDeque<Frame>,
+    write_pending_frames: VecDeque<PendingFrame>,
+    // Number of queued inbound-triggered reply frames (`PingAck` + `InboundReply`)
+    // currently in `write_pending_frames`. Used to back-pressure `recv_frames`
+    // without blocking reads on legitimate local substream writes.
+    pending_inbound_replies: usize,
+    // Number of queued `Ping(ACK)` replies currently in `write_pending_frames`.
+    pending_ping_acks: usize,
+    // Latest inbound `Ping(SYN)` id received while `pending_ping_acks` was at
+    // `MAX_PENDING_PING_ACKS`. Emitted as a `Ping(ACK)` once a slot frees up.
+    coalesced_ping_ack: Option<u32>,
     // When the framed sink first reported back-pressure (poll_ready/poll_flush
     // returned Pending) without making progress since. `None` means the
     // outbound side is currently making progress, so the stall timer is not
@@ -204,6 +236,9 @@ where
             streams: HashMap::default(),
             pending_streams: VecDeque::default(),
             write_pending_frames: VecDeque::default(),
+            pending_inbound_replies: 0,
+            pending_ping_acks: 0,
+            coalesced_ping_ack: None,
             write_pending_since: None,
             write_pending_timer: None,
             read_pending_frames: VecDeque::default(),
@@ -235,14 +270,61 @@ where
         }
 
         // Ignore frames remaining in pending queue
-        self.write_pending_frames.clear();
+        self.clear_write_pending();
         self.send_go_away(cx)?;
         Ok(())
     }
 
+    fn push_write_pending(&mut self, frame: Frame, kind: OutboundFrameKind) {
+        match kind {
+            OutboundFrameKind::Local => {}
+            OutboundFrameKind::InboundReply => {
+                self.pending_inbound_replies += 1;
+            }
+            OutboundFrameKind::PingAck => {
+                self.pending_inbound_replies += 1;
+                self.pending_ping_acks += 1;
+            }
+        }
+        self.write_pending_frames
+            .push_back(PendingFrame { frame, kind });
+    }
+
+    fn on_write_pending_popped(&mut self, kind: OutboundFrameKind) {
+        match kind {
+            OutboundFrameKind::Local => {}
+            OutboundFrameKind::InboundReply => {
+                self.pending_inbound_replies = self.pending_inbound_replies.saturating_sub(1);
+            }
+            OutboundFrameKind::PingAck => {
+                self.pending_inbound_replies = self.pending_inbound_replies.saturating_sub(1);
+                self.pending_ping_acks = self.pending_ping_acks.saturating_sub(1);
+                if let Some(ping_id) = self.coalesced_ping_ack.take() {
+                    self.push_write_pending(
+                        Frame::new_ping(Flags::from(Flag::Ack), ping_id),
+                        OutboundFrameKind::PingAck,
+                    );
+                }
+            }
+        }
+    }
+
+    fn clear_write_pending(&mut self) {
+        self.write_pending_frames.clear();
+        if self.write_pending_frames.capacity() > BUF_SHRINK_THRESHOLD {
+            self.write_pending_frames.shrink_to_fit();
+        }
+        self.pending_inbound_replies = 0;
+        self.pending_ping_acks = 0;
+        self.coalesced_ping_ack = None;
+    }
+
     // Send all pending frames to remote streams
     fn flush(&mut self, cx: &mut Context) -> Result<(), io::Error> {
-        if !self.read_pending_frames.is_empty() || !self.write_pending_frames.is_empty() {
+        if !self.read_pending_frames.is_empty()
+            || !self.write_pending_frames.is_empty()
+            || self.coalesced_ping_ack.is_some()
+        {
             self.send_all(cx)?;
             self.distribute_to_substream(cx)?;
         }
@@ -264,15 +346,26 @@ where
     }
 
     fn send_ping(&mut self, cx: &mut Context, ping_id: Option<u32>) -> Result<u32, io::Error> {
-        let (flag, ping_id) = match ping_id {
-            Some(ping_id) => (Flag::Ack, ping_id),
+        match ping_id {
+            Some(ping_id) => {
+                if self.pending_ping_acks >= MAX_PENDING_PING_ACKS {
+                    // Under outbound back-pressure, coalesce excess Ping(ACK)
+                    // replies down to the newest id rather than growing the
+                    // queue or pausing `recv_frames`. Receiving a newer ACK id
+                    // clears all older inflight pings on the peer side.
+                    self.coalesced_ping_ack = Some(ping_id);
+                    return Ok(ping_id);
+                }
+                let frame = Frame::new_ping(Flags::from(Flag::Ack), ping_id);
+                self.send_frame_with_kind(cx, frame, OutboundFrameKind::PingAck)
+                    .map(|_| ping_id)
+            }
             None => {
                 self.ping_id = self.ping_id.overflowing_add(1).0;
-                (Flag::Syn, self.ping_id)
+                let frame = Frame::new_ping(Flags::from(Flag::Syn), self.ping_id);
+                self.send_frame(cx, frame).map(|_| self.ping_id)
             }
-        };
-        let frame = Frame::new_ping(Flags::from(flag), ping_id);
-        self.send_frame(cx, frame).map(|_| ping_id)
+        }
     }
 
     /// Returns true when the outbound side has been blocked (the framed sink
@@ -347,7 +440,7 @@ where
         code: GoAwayCode,
     ) -> Result<(), io::Error> {
         // clear all pending write and then send go away to close session
-        self.write_pending_frames.clear();
+        self.clear_write_pending();
         let frame = Frame::new_go_away(code);
         self.send_frame(cx, frame)?;
         self.local_go_away = true;
@@ -434,24 +527,39 @@ where
     /// Sink `start_send` NotReady -> buffer full need poll complete
     #[inline]
     fn send_all(&mut self, cx: &mut Context) -> Result<bool, io::Error> {
-        while let Some(frame) = self.write_pending_frames.pop_front() {
+        loop {
             if self.is_dead() {
                 break;
             }
+            if self.write_pending_frames.is_empty() {
+                if let Some(ping_id) = self.coalesced_ping_ack.take() {
+                    self.push_write_pending(
+                        Frame::new_ping(Flags::from(Flag::Ack), ping_id),
+                        OutboundFrameKind::PingAck,
+                    );
+                } else {
+                    break;
+                }
+            }
+            let Some(pending) = self.write_pending_frames.pop_front() else {
+                break;
+            };
 
-            let mut sink = Pin::new(&mut self.framed_stream);
-
-            match sink.as_mut().poll_ready(cx)? {
+            match Pin::new(&mut self.framed_stream).poll_ready(cx)? {
                 Poll::Ready(()) => {
-                    sink.as_mut().start_send(frame)?;
+                    self.on_write_pending_popped(pending.kind);
+                    Pin::new(&mut self.framed_stream).start_send(pending.frame)?;
                     // A frame was successfully accepted by the sink: the
                     // outbound side is making progress, so reset the stall
                     // timer.
                     self.mark_write_progress();
                 }
                 Poll::Pending => {
-                    debug!("[{:?}] framed_stream NotReady, frame: {:?}", self.ty, frame);
-                    self.write_pending_frames.push_front(frame);
+                    debug!(
+                        "[{:?}] framed_stream NotReady, frame: {:?}",
+                        self.ty, pending.frame
+                    );
+                    self.write_pending_frames.push_front(pending);
 
                     // The write only just became blocked: start the stall
                     // timer now (if it wasn't already running) and only fail
@@ -465,6 +573,11 @@ where
                     }
                 }
             }
+        }
+        if self.write_pending_frames.is_empty()
+            && self.write_pending_frames.capacity() > BUF_SHRINK_THRESHOLD
+        {
+            self.write_pending_frames.shrink_to_fit();
         }
         self.poll_complete(cx)?;
         Ok(false)
@@ -494,7 +607,16 @@ where
     }
 
     fn send_frame(&mut self, cx: &mut Context, frame: Frame) -> Result<(), io::Error> {
-        self.write_pending_frames.push_back(frame);
+        self.send_frame_with_kind(cx, frame, OutboundFrameKind::Local)
+    }
+
+    fn send_frame_with_kind(
+        &mut self,
+        cx: &mut Context,
+        frame: Frame,
+        kind: OutboundFrameKind,
+    ) -> Result<(), io::Error> {
+        self.push_write_pending(frame, kind);
         if self.send_all(cx)? {
             debug!("[{:?}] Session::send_frame() finished", self.ty);
         }
@@ -538,7 +660,7 @@ where
                 if self.local_go_away {
                     let flags = Flags::from(Flag::Rst);
                     let frame = Frame::new_window_update(flags, stream_id, 0);
-                    self.send_frame(cx, frame)?;
+                    self.send_frame_with_kind(cx, frame, OutboundFrameKind::InboundReply)?;
                     debug!(
                         "substream({}) local go away send Reset to remote, session.ty={:?}",
                         stream_id, self.ty
@@ -567,7 +689,7 @@ where
                     let mut flags = Flags::from(Flag::Ack);
                     flags.add(Flag::Rst);
                     let frame = Frame::new_window_update(flags, stream_id, 0);
-                    self.write_pending_frames.push_back(frame);
+                    self.push_write_pending(frame, OutboundFrameKind::InboundReply);
                 }
             }
             let disconnected = {
@@ -652,7 +774,7 @@ where
     fn handle_go_away(&mut self, cx: &mut Context, frame: &Frame) -> Result<(), io::Error> {
         let mut close = || -> Result<(), io::Error> {
             self.remote_go_away = true;
-            self.write_pending_frames.clear();
+            self.clear_write_pending();
             if !self.local_go_away {
                 self.send_go_away(cx)?;
             }
@@ -819,14 +941,15 @@ where
 
             let mut is_pending = self.control_poll(cx)?.is_pending();
             if self.read_pending_frames.is_empty()
-                && self.write_pending_frames.len() < MAX_WRITE_PENDING_FRAMES
+                && self.pending_inbound_replies < MAX_PENDING_INBOUND_REPLIES
             {
                 is_pending &= self.recv_frames(cx)?.is_pending();
             } else {
                 trace!(
-                    "[{:?}] skip recv_frames while backpressured: read_pending={} write_pending={}",
+                    "[{:?}] skip recv_frames while backpressured: read_pending={} inbound_replies={} write_pending={}",
                     self.ty,
                     self.read_pending_frames.len(),
+                    self.pending_inbound_replies,
                     self.write_pending_frames.len()
                 );
             }
@@ -1241,9 +1364,10 @@ mod test {
                 ..Default::default()
             };
             let mut session = Session::new_server(NeverWritableSocket, config);
-            session
-                .write_pending_frames
-                .push_back(Frame::new_ping(Flags::from(Flag::Syn), 1));
+            session.push_write_pending(
+                Frame::new_ping(Flags::from(Flag::Syn), 1),
+                super::OutboundFrameKind::Local,
+            );
 
             let result = tokio::time::timeout(Duration::from_secs(1), session.next())
                 .await
@@ -1663,26 +1787,35 @@ mod test {
 
 #[cfg(test)]
 mod ping_flood_regression {
-    //! Regression tests for the inbound `Ping(SYN)` flood memory-exhaustion
-    //! DoS. An unauthenticated remote peer floods `Ping(SYN)` frames while
-    //! declining to read our `Ping(ACK)` replies, so the replies pile up in
-    //! `Session::write_pending_frames`. Inbound reading must stay bounded by
-    //! the outbound backlog, otherwise the queue grows without limit.
-    use super::{MAX_WRITE_PENDING_FRAMES, Session, rt};
+    //! Regression tests for inbound-triggered write-backlog DoS (`Ping(SYN)`
+    //! floods and rejected inbound `Syn` floods), ensuring:
+    //! 1. Inbound `Ping(SYN)` floods coalesce under back-pressure without
+    //!    growing `write_pending_frames` or stalling `recv_frames`.
+    //! 2. Rejected inbound `Syn` floods bound `pending_inbound_replies` and
+    //!    resume automatically via the transport write waker once drained.
+    //! 3. Legitimate bidirectional local data bursts do not pause
+    //!    `recv_frames` or deadlock.
+    //! 4. `write_pending_frames` shrinks its capacity once drained after a
+    //!    burst.
+    use super::{
+        BUF_SHRINK_THRESHOLD, MAX_PENDING_INBOUND_REPLIES, MAX_PENDING_PING_ACKS,
+        OutboundFrameKind, Session, rt,
+    };
     use crate::{
         config::Config,
-        frame::{Flag, Flags, Frame, FrameCodec},
+        frame::{Flag, Flags, Frame, FrameCodec, Type},
     };
     use bytes::BytesMut;
-    use futures::{Stream, task::noop_waker_ref};
+    use futures::{Stream, StreamExt, task::noop_waker_ref};
     use std::{
         io,
         pin::Pin,
-        task::{Context, Poll},
+        sync::{Arc, Mutex},
+        task::{Context, Poll, Waker},
         time::{Duration, Instant},
     };
-    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-    use tokio_util::codec::Encoder;
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+    use tokio_util::codec::{Decoder, Encoder};
 
     /// A remote peer with an endless supply of inbound bytes whose outbound
     /// side accepts at most `write_budget` bytes before returning `Pending`
@@ -1735,6 +1868,77 @@ mod ping_flood_regression {
         }
     }
 
+    struct ControlledState {
+        input: BytesMut,
+        output: BytesMut,
+        write_budget: usize,
+        eof: bool,
+        read_waker: Option<Waker>,
+        write_waker: Option<Waker>,
+        target_written: Option<usize>,
+        written_notify: Arc<tokio::sync::Notify>,
+    }
+
+    struct ControlledSocket(Arc<Mutex<ControlledState>>);
+
+    impl AsyncRead for ControlledSocket {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let mut st = self.0.lock().unwrap();
+            let n = buf.remaining().min(st.input.len());
+            if n > 0 {
+                let chunk = st.input.split_to(n);
+                buf.put_slice(&chunk);
+                return Poll::Ready(Ok(()));
+            }
+            if st.eof {
+                return Poll::Ready(Ok(()));
+            }
+            st.read_waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for ControlledSocket {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut st = self.0.lock().unwrap();
+            let n = st.write_budget.min(buf.len());
+            if n == 0 {
+                st.write_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            st.write_budget -= n;
+            st.output.extend_from_slice(&buf[..n]);
+            if let Some(target) = st.target_written {
+                if st.output.len() >= target {
+                    st.written_notify.notify_waiters();
+                }
+            }
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let mut st = self.0.lock().unwrap();
+            if st.write_budget > 0 {
+                Poll::Ready(Ok(()))
+            } else {
+                st.write_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
     fn encode_pings(start: u32, count: u32) -> BytesMut {
         let mut codec = FrameCodec::default();
         let mut buf = BytesMut::new();
@@ -1746,10 +1950,26 @@ mod ping_flood_regression {
         buf
     }
 
-    /// A peer that never reads must not drive `write_pending_frames` beyond the
-    /// backlog cap, regardless of how many pings it sends.
+    fn encode_stream_syns(start_id: u32, count: u32) -> BytesMut {
+        let mut codec = FrameCodec::default();
+        let mut buf = BytesMut::new();
+        for i in 0..count {
+            let stream_id = start_id + i * 2;
+            codec
+                .encode(
+                    Frame::new_window_update(Flags::from(Flag::Syn), stream_id, 0),
+                    &mut buf,
+                )
+                .unwrap();
+        }
+        buf
+    }
+
+    /// A peer that never reads must not drive `write_pending_frames` beyond
+    /// `MAX_PENDING_PING_ACKS`, regardless of how many pings it sends, while
+    /// preserving the newest ping id in `coalesced_ping_ack`.
     #[test]
-    fn never_reading_peer_is_bounded() {
+    fn never_reading_peer_ping_flood_is_bounded() {
         rt().block_on(async {
             const PINGS: u32 = 200_000;
             let socket = PingFloodSocket {
@@ -1765,25 +1985,37 @@ mod ping_flood_regression {
                     _ => {}
                 }
                 max_pending = max_pending.max(session.write_pending_frames.len());
-                if session.framed_stream.get_ref().input.is_empty() {
+                if session.framed_stream.get_ref().input.is_empty()
+                    && session.framed_stream.read_buffer().is_empty()
+                {
                     break;
                 }
             }
             assert!(
-                max_pending <= MAX_WRITE_PENDING_FRAMES,
-                "write_pending_frames grew to {max_pending}, cap is {MAX_WRITE_PENDING_FRAMES}"
+                max_pending > 0,
+                "expected inbound pings to exercise the write queue"
             );
+            assert!(
+                max_pending <= MAX_PENDING_PING_ACKS,
+                "write_pending_frames grew to {max_pending}, cap is {MAX_PENDING_PING_ACKS}"
+            );
+            assert_eq!(session.pending_ping_acks, MAX_PENDING_PING_ACKS);
+            assert_eq!(session.pending_inbound_replies, MAX_PENDING_PING_ACKS);
+            assert_eq!(session.coalesced_ping_ack, Some(PINGS - 1));
         })
     }
 
-    /// A peer that reads just enough to keep resetting the write-stall timer
-    /// must still not grow the queue past the cap over many timeout periods.
+    /// A peer that trickle-reads just enough bytes to keep resetting the
+    /// write-stall timer must still not grow the queue past the cap over many
+    /// timeout periods.
     #[test]
-    fn slow_reading_peer_cannot_bypass_bound() {
+    fn slow_reading_peer_ping_flood_cannot_bypass_bound() {
         rt().block_on(async {
-            let mut config = Config::default();
-            config.connection_write_timeout = Duration::from_millis(300);
-            config.enable_keepalive = false;
+            let config = Config {
+                connection_write_timeout: Duration::from_millis(120),
+                enable_keepalive: false,
+                ..Default::default()
+            };
             let socket = PingFloodSocket {
                 input: BytesMut::new(),
                 write_budget: 0,
@@ -1793,18 +2025,21 @@ mod ping_flood_regression {
             let start = Instant::now();
             let mut next_id = 0u32;
             let mut max_pending = 0;
-            // Run for several multiples of the 300ms write timeout.
-            while start.elapsed() < Duration::from_secs(2) {
+            // Run across several multiples of the 120ms write timeout.
+            while start.elapsed() < Duration::from_millis(500) {
                 {
                     let socket = session.framed_stream.get_mut();
-                    socket.input.extend_from_slice(&encode_pings(next_id, 20_000));
-                    // Trickle-read: enough to reset the stall timer, far less
-                    // than the attacker sends.
-                    socket.write_budget += 64 * 1024;
+                    socket
+                        .input
+                        .extend_from_slice(&encode_pings(next_id, 10_000));
+                    // True trickle-read: only 16 frames (192 bytes) per tick,
+                    // enough to keep advancing the sink and resetting the stall
+                    // timer, far less than the attacker sends.
+                    socket.write_budget += 12 * 16;
                 }
-                next_id += 20_000;
+                next_id += 10_000;
                 let mut dead = false;
-                for _ in 0..50_000 {
+                for _ in 0..2_000 {
                     match Pin::new(&mut session).poll_next(&mut cx) {
                         Poll::Ready(None) | Poll::Ready(Some(Err(_))) => {
                             dead = true;
@@ -1820,11 +2055,367 @@ mod ping_flood_regression {
                 if dead {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
             }
             assert!(
-                max_pending <= MAX_WRITE_PENDING_FRAMES,
-                "write_pending_frames grew to {max_pending}, cap is {MAX_WRITE_PENDING_FRAMES}"
+                max_pending > 0,
+                "expected trickle-read ping flood to exercise the write queue"
+            );
+            assert!(
+                max_pending <= MAX_PENDING_PING_ACKS,
+                "write_pending_frames grew to {max_pending}, cap is {MAX_PENDING_PING_ACKS}"
+            );
+        })
+    }
+
+    /// Rejected inbound `Syn` floods must be bounded by
+    /// `MAX_PENDING_INBOUND_REPLIES` while blocked, resume automatically via
+    /// the write waker once the peer starts reading, drain all `Ack|Rst`
+    /// replies, and shrink the queue capacity afterwards.
+    #[test]
+    fn rejected_syn_flood_is_bounded_and_resumes_on_drain() {
+        rt().block_on(async {
+            const SYNS: u32 = 5_000;
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let state = Arc::new(Mutex::new(ControlledState {
+                input: encode_stream_syns(1, SYNS),
+                output: BytesMut::new(),
+                write_budget: 0,
+                eof: false,
+                read_waker: None,
+                write_waker: None,
+                target_written: Some(SYNS as usize * 12),
+                written_notify: notify.clone(),
+            }));
+
+            let config = Config {
+                enable_keepalive: false,
+                max_stream_count: 0,
+                connection_write_timeout: Duration::from_secs(5),
+                ..Default::default()
+            };
+            let mut session = Session::new_server(ControlledSocket(state.clone()), config);
+
+            // Drive session until it hits backpressure on rejected Syn replies.
+            let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+            let handle = tokio::spawn(async move {
+                let mut paused_tx = Some(paused_tx);
+                // First poll via `poll_fn` to observe paused state cleanly,
+                // then finish draining on EOF.
+                futures::future::poll_fn(|cx| {
+                    let res = Pin::new(&mut session).poll_next(cx);
+                    if session.pending_inbound_replies >= MAX_PENDING_INBOUND_REPLIES {
+                        if let Some(tx) = paused_tx.take() {
+                            let _ = tx.send((
+                                session.write_pending_frames.len(),
+                                session.pending_inbound_replies,
+                                session.write_pending_frames.capacity(),
+                            ));
+                        }
+                    }
+                    match res {
+                        Poll::Ready(None) => Poll::Ready(Ok(())),
+                        Poll::Ready(Some(Err(e))) => Poll::Ready(Err(e)),
+                        Poll::Ready(Some(Ok(_))) => {
+                            panic!("no stream should be accepted when max_stream_count == 0")
+                        }
+                        Poll::Pending => Poll::Pending,
+                    }
+                })
+                .await
+                .expect("session should exit cleanly on EOF");
+                session
+            });
+
+            let (queued_len, inbound_replies, peak_cap) =
+                tokio::time::timeout(Duration::from_secs(2), paused_rx)
+                    .await
+                    .expect("session did not reach rejected-Syn backpressure")
+                    .unwrap();
+            assert_eq!(queued_len, MAX_PENDING_INBOUND_REPLIES);
+            assert_eq!(inbound_replies, MAX_PENDING_INBOUND_REPLIES);
+            assert!(peak_cap >= MAX_PENDING_INBOUND_REPLIES);
+
+            // Confirm input reading actually paused with unread Syn frames left
+            // and a write waker registered.
+            let write_waker = {
+                let mut st = state.lock().unwrap();
+                assert!(
+                    !st.input.is_empty(),
+                    "recv_frames should have paused before consuming all Syn frames"
+                );
+                assert_eq!(st.output.len(), 0);
+                st.write_budget = usize::MAX / 2;
+                st.write_waker
+                    .take()
+                    .expect("write waker must be registered while backpressured")
+            };
+
+            // Wake ONLY the write waker: session must resume reading and emit
+            // all 5,000 Ack|Rst frames.
+            write_waker.wake();
+
+            tokio::time::timeout(Duration::from_secs(2), notify.notified())
+                .await
+                .expect("session did not resume and drain all Ack|Rst replies");
+
+            // Now signal EOF and wake the read waker to inspect final session state.
+            {
+                let mut st = state.lock().unwrap();
+                assert!(st.input.is_empty());
+                assert_eq!(st.output.len(), SYNS as usize * 12);
+                st.eof = true;
+                if let Some(w) = st.read_waker.take() {
+                    w.wake();
+                }
+            }
+
+            let session = tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("session did not exit on EOF")
+                .unwrap();
+
+            assert!(session.write_pending_frames.is_empty());
+            assert_eq!(session.pending_inbound_replies, 0);
+            assert_eq!(session.pending_ping_acks, 0);
+            assert!(session.coalesced_ping_ack.is_none());
+            assert!(
+                session.write_pending_frames.capacity() <= BUF_SHRINK_THRESHOLD,
+                "write_pending_frames capacity {} did not shrink below {}",
+                session.write_pending_frames.capacity(),
+                BUF_SHRINK_THRESHOLD
+            );
+        })
+    }
+
+    /// Under a Ping(SYN) flood with a stalled write side, coalescing Ping(ACK)
+    /// must NOT stall `recv_frames` for subsequent stream opens, and once the
+    /// write side drains the coalesced latest ping id must be delivered.
+    #[test]
+    fn ping_flood_coalesces_without_stalling_reads_and_delivers_latest_ack() {
+        rt().block_on(async {
+            const PINGS: u32 = 1_000;
+            let mut input = encode_pings(0, PINGS);
+            input.extend_from_slice(&encode_stream_syns(1, 1));
+
+            let notify = Arc::new(tokio::sync::Notify::new());
+            let state = Arc::new(Mutex::new(ControlledState {
+                input,
+                output: BytesMut::new(),
+                write_budget: 0,
+                eof: false,
+                read_waker: None,
+                write_waker: None,
+                target_written: None,
+                written_notify: notify.clone(),
+            }));
+
+            let config = Config {
+                enable_keepalive: false,
+                connection_write_timeout: Duration::from_secs(5),
+                ..Default::default()
+            };
+            let mut session = Session::new_server(ControlledSocket(state.clone()), config);
+
+            // Even while write_budget == 0 and 1,000 pings arrived, stream 1
+            // must still be accepted (Ping(ACK) coalescing does not pause reads).
+            let stream = tokio::time::timeout(Duration::from_secs(2), session.next())
+                .await
+                .expect("stream open was stalled by Ping(SYN) flood")
+                .expect("session ended unexpectedly")
+                .expect("session errored");
+            assert_eq!(stream.id(), 1);
+            assert!(session.pending_ping_acks <= MAX_PENDING_PING_ACKS);
+            assert_eq!(session.coalesced_ping_ack, Some(PINGS - 1));
+
+            // Keep stream alive and let session drain once peer starts reading.
+            let handle = tokio::spawn(async move {
+                while let Some(res) = session.next().await {
+                    res.expect("session errored while draining");
+                }
+                session
+            });
+
+            // Wait briefly for the spawned task to register its write_waker,
+            // then open write_budget and signal EOF once input is empty.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            {
+                let mut st = state.lock().unwrap();
+                st.write_budget = usize::MAX / 2;
+                st.eof = true;
+                if let Some(w) = st.write_waker.take() {
+                    w.wake();
+                }
+                if let Some(w) = st.read_waker.take() {
+                    w.wake();
+                }
+            }
+
+            let session = tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("session did not drain and exit")
+                .unwrap();
+            drop(stream);
+
+            assert!(session.write_pending_frames.is_empty());
+            assert_eq!(session.pending_ping_acks, 0);
+            assert_eq!(session.pending_inbound_replies, 0);
+            assert!(session.coalesced_ping_ack.is_none());
+
+            // Verify the coalesced newest Ping(ACK) (id == PINGS - 1) was written.
+            let mut output = state.lock().unwrap().output.split();
+            let mut codec = FrameCodec::default();
+            let mut saw_latest_ack = false;
+            while let Some(frame) = codec.decode(&mut output).unwrap() {
+                if frame.ty() == Type::Ping
+                    && frame.flags().contains(Flag::Ack)
+                    && frame.length() == PINGS - 1
+                {
+                    saw_latest_ack = true;
+                }
+            }
+            assert!(
+                saw_latest_ack,
+                "expected coalesced Ping(ACK, {}) to be delivered after drain",
+                PINGS - 1
+            );
+        })
+    }
+
+    /// Two healthy peers simultaneously bursting > 4096 small local frames
+    /// (still well within a single stream's 256 KiB initial window) over a
+    /// bounded full-duplex transport must NOT mutually deadlock.
+    #[test]
+    fn bidirectional_small_frame_burst_does_not_deadlock() {
+        rt().block_on(async {
+            const NUM_WRITES: usize = 6_000;
+            const CHUNK_SIZE: usize = 32;
+            const TOTAL: usize = NUM_WRITES * CHUNK_SIZE;
+
+            let (io_a, io_b) = tokio::io::duplex(16 * 1024);
+            let cfg = Config {
+                enable_keepalive: false,
+                connection_write_timeout: Duration::from_secs(1),
+                ..Default::default()
+            };
+
+            let mut sess_a = Session::new_client(io_a, cfg);
+            let mut sess_b = Session::new_server(io_b, cfg);
+
+            let mut s1_a = sess_a.open_stream().unwrap();
+            let mut s2_b = sess_b.open_stream().unwrap();
+
+            let (tx_s2_a, rx_s2_a) = tokio::sync::oneshot::channel();
+            let (tx_s1_b, rx_s1_b) = tokio::sync::oneshot::channel();
+
+            let h_sess_a = tokio::spawn(async move {
+                let mut tx = Some(tx_s2_a);
+                while let Some(res) = sess_a.next().await {
+                    let stream = res.expect("session A should not time out or error");
+                    if let Some(tx) = tx.take() {
+                        let _ = tx.send(stream);
+                    }
+                }
+            });
+
+            let h_sess_b = tokio::spawn(async move {
+                let mut tx = Some(tx_s1_b);
+                while let Some(res) = sess_b.next().await {
+                    let stream = res.expect("session B should not time out or error");
+                    if let Some(tx) = tx.take() {
+                        let _ = tx.send(stream);
+                    }
+                }
+            });
+
+            // Establish both streams first.
+            s1_a.write_all(&[1]).await.unwrap();
+            s2_b.write_all(&[2]).await.unwrap();
+            let mut s1_b = rx_s1_b.await.unwrap();
+            let mut s2_a = rx_s2_a.await.unwrap();
+            let mut tmp = [0u8; 1];
+            s1_b.read_exact(&mut tmp).await.unwrap();
+            s2_a.read_exact(&mut tmp).await.unwrap();
+
+            // Both sides enqueue 6,000 x 32B (192 KiB < 256 KiB send window)
+            // before starting readers, forcing both write_pending_frames queues
+            // to build a deep local backlog simultaneously.
+            let chunk = vec![0x42u8; CHUNK_SIZE];
+            let chunk_b = chunk.clone();
+            let t_wa = tokio::spawn(async move {
+                for _ in 0..NUM_WRITES {
+                    s1_a.write_all(&chunk).await?;
+                }
+                Ok::<(), io::Error>(())
+            });
+            let t_wb = tokio::spawn(async move {
+                for _ in 0..NUM_WRITES {
+                    s2_b.write_all(&chunk_b).await?;
+                }
+                Ok::<(), io::Error>(())
+            });
+
+            t_wa.await.unwrap().unwrap();
+            t_wb.await.unwrap().unwrap();
+
+            // Give both session tasks time to drain event_receiver into
+            // write_pending_frames while duplex buffers are saturated.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let t_ra = tokio::spawn(async move {
+                let mut buf = vec![0u8; TOTAL];
+                s2_a.read_exact(&mut buf).await
+            });
+            let t_rb = tokio::spawn(async move {
+                let mut buf = vec![0u8; TOTAL];
+                s1_b.read_exact(&mut buf).await
+            });
+
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let (r1, r2) = futures::future::join(t_ra, t_rb).await;
+                r1.unwrap().expect("reader A failed");
+                r2.unwrap().expect("reader B failed");
+            })
+            .await
+            .expect("bidirectional small-frame burst deadlocked");
+
+            h_sess_a.abort();
+            h_sess_b.abort();
+        })
+    }
+
+    /// `write_pending_frames` must release excess VecDeque capacity once a
+    /// local write spike drains back to empty.
+    #[test]
+    fn write_pending_frames_shrinks_after_burst_drains() {
+        rt().block_on(async {
+            let socket = PingFloodSocket {
+                input: BytesMut::new(),
+                write_budget: 0,
+            };
+            let mut session = Session::new_server(
+                socket,
+                Config {
+                    enable_keepalive: false,
+                    ..Default::default()
+                },
+            );
+            for i in 0..1_024u32 {
+                session.push_write_pending(
+                    Frame::new_ping(Flags::from(Flag::Syn), i),
+                    OutboundFrameKind::Local,
+                );
+            }
+            assert!(session.write_pending_frames.capacity() > BUF_SHRINK_THRESHOLD);
+
+            session.framed_stream.get_mut().write_budget = usize::MAX / 2;
+            let mut cx = Context::from_waker(noop_waker_ref());
+            assert!(!session.send_all(&mut cx).unwrap());
+            assert!(session.write_pending_frames.is_empty());
+            assert!(
+                session.write_pending_frames.capacity() <= BUF_SHRINK_THRESHOLD,
+                "expected write_pending_frames capacity to shrink, got {}",
+                session.write_pending_frames.capacity()
             );
         })
     }
