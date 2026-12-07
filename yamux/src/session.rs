@@ -2106,11 +2106,12 @@ mod ping_flood_regression {
                     let res = Pin::new(&mut session).poll_next(cx);
                     if session.pending_inbound_replies >= MAX_PENDING_INBOUND_REPLIES {
                         if let Some(tx) = paused_tx.take() {
-                            let _ = tx.send((
+                            tx.send((
                                 session.write_pending_frames.len(),
                                 session.pending_inbound_replies,
                                 session.write_pending_frames.capacity(),
-                            ));
+                            ))
+                            .ok();
                         }
                     }
                     match res {
@@ -2313,7 +2314,7 @@ mod ping_flood_regression {
                 while let Some(res) = sess_a.next().await {
                     let stream = res.expect("session A should not time out or error");
                     if let Some(tx) = tx.take() {
-                        let _ = tx.send(stream);
+                        tx.send(stream).ok();
                     }
                 }
             });
@@ -2323,7 +2324,7 @@ mod ping_flood_regression {
                 while let Some(res) = sess_b.next().await {
                     let stream = res.expect("session B should not time out or error");
                     if let Some(tx) = tx.take() {
-                        let _ = tx.send(stream);
+                        tx.send(stream).ok();
                     }
                 }
             });
