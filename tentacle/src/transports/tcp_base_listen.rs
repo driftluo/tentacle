@@ -359,6 +359,69 @@ impl Stream for TcpBaseListener {
     }
 }
 
+const PROTOCOL_PREFIX_LEN: usize = 16;
+const PARTIAL_PEEK_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+fn remaining_timeout(started_at: std::time::Instant, total: Duration) -> Option<Duration> {
+    total
+        .checked_sub(started_at.elapsed())
+        .filter(|remaining| !remaining.is_zero())
+}
+
+/// Peek a complete 16-byte protocol prefix without consuming it, enforcing
+/// `timeout` even when the peer sends 0 bytes, and yielding cooperatively on
+/// short (1..15 byte) peeks so partial input cannot busy-spin the runtime.
+async fn peek_protocol_prefix(
+    stream: &TcpStream,
+    timeout: Duration,
+) -> io::Result<[u8; PROTOCOL_PREFIX_LEN]> {
+    peek_protocol_prefix_with(timeout, || async {
+        let mut prefix = [0u8; PROTOCOL_PREFIX_LEN];
+        let n = stream.peek(&mut prefix).await?;
+        Ok((n, prefix))
+    })
+    .await
+}
+
+async fn peek_protocol_prefix_with<F, Fut>(
+    timeout: Duration,
+    mut peek: F,
+) -> io::Result<[u8; PROTOCOL_PREFIX_LEN]>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = io::Result<(usize, [u8; PROTOCOL_PREFIX_LEN])>>,
+{
+    if timeout.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "protocol detection timed out",
+        ));
+    }
+
+    crate::runtime::timeout(timeout, async {
+        loop {
+            let (n, prefix) = peek().await?;
+            match n {
+                PROTOCOL_PREFIX_LEN => return Ok(prefix),
+                0 => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "connection closed during protocol detection",
+                    ));
+                }
+                _ => {
+                    // Partial peeked bytes remain immediately readable in the
+                    // kernel buffer. Yield briefly so other tasks and the
+                    // timeout deadline make progress without CPU spin.
+                    crate::runtime::delay_for(PARTIAL_PEEK_RETRY_DELAY).await;
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "protocol detection timed out"))?
+}
+
 async fn protocol_select(
     mut stream: TcpStream,
     timeout: Duration,
@@ -368,30 +431,22 @@ async fn protocol_select(
     trusted_proxies: Arc<Vec<IpAddr>>,
     #[cfg(feature = "tls")] acceptor: TlsAcceptor,
 ) {
-    let mut peek_buf = [0u8; 16];
-    let now = std::time::Instant::now();
-    loop {
-        match stream.peek(&mut peek_buf).await {
-            Ok(n) => {
-                if n != 16 {
-                    if now.elapsed() > timeout {
-                        debug!(
-                            "In the timeout range, stream can't read more than 16 byte data, 
-                        We need to give up this suspected offensive stream"
-                        );
-                        return;
-                    } else {
-                        continue;
-                    }
-                }
-                break;
-            }
-            Err(e) => {
-                debug!("stream encountered err: {}, close unexpectedly", e);
-                return;
-            }
+    let started_at = std::time::Instant::now();
+    let Some(remaining) = remaining_timeout(started_at, timeout) else {
+        debug!("protocol detection timed out before initial peek");
+        return;
+    };
+    #[cfg_attr(not(any(feature = "tls", feature = "ws")), allow(unused_variables))]
+    let peek_buf = match peek_protocol_prefix(&stream, remaining).await {
+        Ok(prefix) => prefix,
+        Err(error) => {
+            debug!(
+                "stream encountered error during protocol detection: {}",
+                error
+            );
+            return;
         }
-    }
+    };
 
     // Track whether PROXY protocol has been parsed (to avoid double parsing when
     // TcpAndTls continues to OnlyTcp or OnlyTls)
@@ -403,13 +458,17 @@ async fn protocol_select(
         match upgrade_mode {
             UpgradeModeEnum::OnlyTcp => {
                 // Check if connection is from trusted proxy and try to parse PROXY protocol
-                if !proxy_parsed
-                    && trusted_proxies.contains(&remote_address.ip())
-                    && try_parse_proxy_protocol(&mut stream, timeout, &mut remote_address)
+                if !proxy_parsed && trusted_proxies.contains(&remote_address.ip()) {
+                    let Some(remaining) = remaining_timeout(started_at, timeout) else {
+                        debug!("protocol_select deadline expired before PROXY parsing");
+                        return;
+                    };
+                    if try_parse_proxy_protocol(&mut stream, remaining, &mut remote_address)
                         .await
                         .is_err()
-                {
-                    return;
+                    {
+                        return;
+                    }
                 }
 
                 if sender
@@ -428,11 +487,30 @@ async fn protocol_select(
             UpgradeModeEnum::OnlyWs => {
                 // Check if connection is from trusted proxy and try to extract X-Forwarded-For
                 if trusted_proxies.contains(&remote_address.ip()) {
-                    remote_address =
-                        extract_forwarded_for_from_ws_handshake(&stream, remote_address).await;
+                    let Some(remaining) = remaining_timeout(started_at, timeout) else {
+                        debug!("protocol_select deadline expired before WS forwarded-for peek");
+                        return;
+                    };
+                    match extract_forwarded_for_from_ws_handshake(
+                        &stream,
+                        remaining,
+                        remote_address,
+                    )
+                    .await
+                    {
+                        Ok(addr) => remote_address = addr,
+                        Err(_) => {
+                            debug!("peek websocket forwarded-for header timeout");
+                            return;
+                        }
+                    }
                 }
 
-                match crate::runtime::timeout(timeout, accept_async(stream)).await {
+                let Some(remaining) = remaining_timeout(started_at, timeout) else {
+                    debug!("accept websocket stream timeout");
+                    return;
+                };
+                match crate::runtime::timeout(remaining, accept_async(stream)).await {
                     Err(_) => {
                         debug!("accept websocket stream timeout");
                     }
@@ -458,16 +536,24 @@ async fn protocol_select(
             #[cfg(feature = "tls")]
             UpgradeModeEnum::OnlyTls => {
                 // Check if connection is from trusted proxy and try to parse PROXY protocol
-                if !proxy_parsed
-                    && trusted_proxies.contains(&remote_address.ip())
-                    && try_parse_proxy_protocol(&mut stream, timeout, &mut remote_address)
+                if !proxy_parsed && trusted_proxies.contains(&remote_address.ip()) {
+                    let Some(remaining) = remaining_timeout(started_at, timeout) else {
+                        debug!("protocol_select deadline expired before PROXY parsing");
+                        return;
+                    };
+                    if try_parse_proxy_protocol(&mut stream, remaining, &mut remote_address)
                         .await
                         .is_err()
-                {
-                    return;
+                    {
+                        return;
+                    }
                 }
 
-                match crate::runtime::timeout(timeout, acceptor.accept(stream)).await {
+                let Some(remaining) = remaining_timeout(started_at, timeout) else {
+                    debug!("accept tls server stream timeout");
+                    return;
+                };
+                match crate::runtime::timeout(remaining, acceptor.accept(stream)).await {
                     Err(_) => debug!("accept tls server stream timeout"),
                     Ok(res) => match res {
                         Ok(stream) => {
@@ -492,7 +578,12 @@ async fn protocol_select(
             UpgradeModeEnum::TcpAndTls => {
                 // Parse PROXY protocol first if from trusted proxy, then re-peek for protocol detection
                 let current_peek_buf = if trusted_proxies.contains(&remote_address.ip()) {
-                    match crate::runtime::timeout(timeout, parse_proxy_protocol(&mut stream)).await
+                    let Some(remaining) = remaining_timeout(started_at, timeout) else {
+                        debug!("protocol_select deadline expired before PROXY parsing");
+                        return;
+                    };
+                    match crate::runtime::timeout(remaining, parse_proxy_protocol(&mut stream))
+                        .await
                     {
                         Ok(ProxyProtocolResult::Success(addr)) => {
                             debug!(
@@ -502,27 +593,20 @@ async fn protocol_select(
                             proxy_parsed = true;
                             remote_address = addr;
                             // After parsing PROXY protocol, we need to peek fresh data
-                            let mut new_peek_buf = [0u8; 16];
-                            let peek_now = std::time::Instant::now();
-                            loop {
-                                match stream.peek(&mut new_peek_buf).await {
-                                    Ok(n) if n == 16 => break,
-                                    Ok(_) => {
-                                        if peek_now.elapsed() > timeout {
-                                            debug!(
-                                                "Failed to peek 16 bytes after PROXY protocol parsing"
-                                            );
-                                            return;
-                                        }
-                                        continue;
-                                    }
-                                    Err(e) => {
-                                        debug!("stream encountered err after PROXY parsing: {}", e);
-                                        return;
-                                    }
+                            let Some(remaining) = remaining_timeout(started_at, timeout) else {
+                                debug!("protocol detection timed out after PROXY parsing");
+                                return;
+                            };
+                            match peek_protocol_prefix(&stream, remaining).await {
+                                Ok(prefix) => prefix,
+                                Err(error) => {
+                                    debug!(
+                                        "protocol detection failed after PROXY parsing: {}",
+                                        error
+                                    );
+                                    return;
                                 }
                             }
-                            new_peek_buf
                         }
                         Ok(ProxyProtocolResult::NotProxyProtocol) => {
                             debug!("Not a PROXY protocol connection from {}", remote_address);
@@ -700,15 +784,17 @@ async fn try_parse_proxy_protocol(
 #[cfg(feature = "ws")]
 async fn extract_forwarded_for_from_ws_handshake(
     stream: &TcpStream,
+    timeout: Duration,
     fallback_address: SocketAddr,
-) -> SocketAddr {
+) -> std::result::Result<SocketAddr, ()> {
     use std::net::IpAddr;
 
     // Peek enough bytes to read HTTP headers (4KB should be enough for most cases)
     let mut peek_buf = [0u8; 4096];
-    let n = match stream.peek(&mut peek_buf).await {
-        Ok(n) => n,
-        Err(_) => return fallback_address,
+    let n = match crate::runtime::timeout(timeout, stream.peek(&mut peek_buf)).await {
+        Ok(Ok(n)) => n,
+        Ok(Err(_)) => return Ok(fallback_address),
+        Err(_) => return Err(()),
     };
 
     // Parse HTTP request headers
@@ -716,7 +802,7 @@ async fn extract_forwarded_for_from_ws_handshake(
     let mut req = httparse::Request::new(&mut headers);
 
     if req.parse(&peek_buf[..n]).is_err() {
-        return fallback_address;
+        return Ok(fallback_address);
     }
 
     // Look for X-Forwarded-For and X-Forwarded-Port headers
@@ -747,7 +833,7 @@ async fn extract_forwarded_for_from_ws_handshake(
         }
     }
 
-    match forwarded_ip {
+    Ok(match forwarded_ip {
         Some(ip) => {
             // Use X-Forwarded-Port if available, otherwise fallback to the original port
             let port = forwarded_port.unwrap_or(fallback_address.port());
@@ -755,5 +841,229 @@ async fn extract_forwarded_for_from_ws_handshake(
             SocketAddr::new(ip, port)
         }
         None => fallback_address,
+    })
+}
+
+#[cfg(test)]
+mod protocol_select_tests {
+    use super::*;
+    use futures::future;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::AsyncReadExt;
+    #[cfg(feature = "tls")]
+    use tokio::io::AsyncWriteExt;
+
+    /// A silent 0-byte TCP client must time out within `timeout` and observe
+    /// socket closure rather than hanging `protocol_select` forever.
+    #[tokio::test]
+    async fn zero_byte_silent_tcp_peer_times_out_and_closes_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted, client) = tokio::join!(listener.accept(), TcpStream::connect(addr));
+        let (server, remote) = accepted.unwrap();
+        let mut client = client.unwrap();
+
+        let (sender, mut receiver) = mpsc::channel(1);
+        let timeout = Duration::from_millis(120);
+        let started_at = std::time::Instant::now();
+
+        crate::runtime::timeout(
+            Duration::from_secs(2),
+            protocol_select(
+                server,
+                timeout,
+                UpgradeModeEnum::OnlyTcp,
+                sender,
+                remote,
+                Arc::new(Vec::new()),
+                #[cfg(feature = "tls")]
+                TlsAcceptor::from(Arc::new(default_tls_server_config())),
+            ),
+        )
+        .await
+        .expect("0-byte silent TCP socket must not hang protocol_select");
+
+        let elapsed = started_at.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(80) && elapsed < Duration::from_secs(1),
+            "unexpected elapsed time for 0-byte timeout: {elapsed:?}"
+        );
+        // No stream should be forwarded, and the dropped server socket must
+        // close the peer TCP connection cleanly with EOF.
+        assert!(receiver.try_recv().is_err());
+        let mut buf = [0u8; 1];
+        let n = crate::runtime::timeout(Duration::from_secs(1), client.read(&mut buf))
+            .await
+            .expect("client read should observe EOF after server drops socket")
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn pending_peek_times_out() {
+        let error = crate::runtime::timeout(
+            Duration::from_secs(2),
+            peek_protocol_prefix_with(Duration::from_millis(30), future::pending),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn partial_peek_yields_and_obeys_deadline() {
+        let reads = AtomicUsize::new(0);
+        let error = peek_protocol_prefix_with(Duration::from_millis(40), || {
+            let count = reads.fetch_add(1, Ordering::SeqCst);
+            future::ready(if count < 15 {
+                Ok((1, [0; PROTOCOL_PREFIX_LEN]))
+            } else {
+                Err(io::Error::other("detector polled without yielding"))
+            })
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(reads.load(Ordering::SeqCst) <= 15);
+    }
+
+    #[tokio::test]
+    async fn eof_and_io_errors_are_not_retried() {
+        for kind in [io::ErrorKind::UnexpectedEof, io::ErrorKind::ConnectionReset] {
+            let reads = AtomicUsize::new(0);
+            let error = peek_protocol_prefix_with(Duration::from_secs(1), || {
+                assert_eq!(reads.fetch_add(1, Ordering::SeqCst), 0);
+                future::ready(if kind == io::ErrorKind::UnexpectedEof {
+                    Ok((0, [0; PROTOCOL_PREFIX_LEN]))
+                } else {
+                    Err(io::Error::from(kind))
+                })
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(error.kind(), kind);
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_prefix_is_returned_after_partial_read() {
+        let mut reads = 0;
+        let prefix = [7; PROTOCOL_PREFIX_LEN];
+        let result = peek_protocol_prefix_with(Duration::from_secs(1), || {
+            reads += 1;
+            future::ready(Ok((
+                if reads == 1 { 8 } else { PROTOCOL_PREFIX_LEN },
+                prefix,
+            )))
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, prefix);
+        assert_eq!(reads, 2);
+    }
+
+    /// A peer behind a trusted proxy that sends a PROXY header and then goes
+    /// silent must time out within the single overall `timeout` deadline
+    /// rather than hanging forever or getting a fresh full timeout per stage.
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn post_proxy_silent_peer_enforces_single_overall_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted, client) = tokio::join!(listener.accept(), TcpStream::connect(addr));
+        let (server, remote) = accepted.unwrap();
+        let mut client = client.unwrap();
+
+        let total_timeout = Duration::from_millis(250);
+        let (sender, mut receiver) = mpsc::channel(1);
+        let started_at = std::time::Instant::now();
+
+        let client_task = tokio::spawn(async move {
+            // Spend ~120ms before sending the PROXY header, then stay silent.
+            crate::runtime::delay_for(Duration::from_millis(120)).await;
+            client
+                .write_all(b"PROXY TCP4 10.0.0.1 127.0.0.1 1234 80\r\n")
+                .await
+                .unwrap();
+            // Wait for server to close the socket on deadline expiry.
+            let mut buf = [0u8; 1];
+            let n = crate::runtime::timeout(Duration::from_secs(2), client.read(&mut buf))
+                .await
+                .expect("client should observe EOF after server times out")
+                .unwrap();
+            assert_eq!(n, 0);
+        });
+
+        crate::runtime::timeout(
+            Duration::from_secs(2),
+            protocol_select(
+                server,
+                total_timeout,
+                UpgradeModeEnum::TcpAndTls,
+                sender,
+                remote,
+                Arc::new(vec![remote.ip()]),
+                TlsAcceptor::from(Arc::new(default_tls_server_config())),
+            ),
+        )
+        .await
+        .expect("post-PROXY silent peer must not hang protocol_select");
+
+        let elapsed = started_at.elapsed();
+        // With per-stage timeouts this would take >= 120ms + 250ms = 370ms.
+        // With a single overall deadline it finishes right around 250ms.
+        assert!(
+            elapsed < Duration::from_millis(340),
+            "post-PROXY protocol_select exceeded single overall deadline ({total_timeout:?}): took {elapsed:?}"
+        );
+        assert!(receiver.try_recv().is_err());
+        client_task.await.unwrap();
+    }
+
+    #[cfg(feature = "tls")]
+    #[tokio::test]
+    async fn post_proxy_valid_prefix_preserves_address_and_stream() {
+        use futures::StreamExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted, client) = tokio::join!(listener.accept(), TcpStream::connect(addr));
+        let (server, remote) = accepted.unwrap();
+        let mut client = client.unwrap();
+
+        let prefix = [0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        client
+            .write_all(b"PROXY TCP4 10.0.0.1 127.0.0.1 1234 80\r\n")
+            .await
+            .unwrap();
+        client.write_all(&prefix).await.unwrap();
+
+        let (sender, mut receiver) = mpsc::channel(1);
+        let select = protocol_select(
+            server,
+            Duration::from_secs(1),
+            UpgradeModeEnum::TcpAndTls,
+            sender,
+            remote,
+            Arc::new(vec![remote.ip()]),
+            TlsAcceptor::from(Arc::new(default_tls_server_config())),
+        );
+        let (_, result) = crate::runtime::timeout(Duration::from_secs(2), async {
+            tokio::join!(select, receiver.next())
+        })
+        .await
+        .unwrap();
+        let (address, stream) = result.expect("TCP stream after PROXY header");
+        assert_eq!(address.to_string(), "/ip4/10.0.0.1/tcp/1234");
+        let MultiStream::Tcp(mut stream) = stream else {
+            panic!("expected TCP stream");
+        };
+        let mut observed = [0u8; PROTOCOL_PREFIX_LEN];
+        crate::runtime::timeout(Duration::from_secs(1), stream.read_exact(&mut observed))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(observed, prefix);
     }
 }
