@@ -6,7 +6,7 @@ use std::{
     io,
     pin::Pin,
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_tungstenite::{
@@ -19,7 +19,7 @@ use crate::{
     multiaddr::Multiaddr,
     runtime::TcpStream,
     service::config::TcpSocketConfig,
-    transports::{Result, TransportDial, TransportFuture, tcp_dial},
+    transports::{Result, TransportDial, TransportFuture, remaining_timeout, tcp_dial},
     utils::{dns::DnsResolver, multiaddr_to_socketaddr},
 };
 
@@ -30,13 +30,19 @@ async fn connect(
     original: Option<Multiaddr>,
     tcp_config: TcpSocketConfig,
 ) -> Result<(Multiaddr, WsStream)> {
+    let started_at = Instant::now();
     let addr = address.await?;
     match multiaddr_to_socketaddr(&addr) {
         Some(socket_address) => {
             let url = format!("ws://{}:{}", socket_address.ip(), socket_address.port());
-            let tcp = tcp_dial(socket_address, tcp_config, timeout).await?;
+            let remaining = remaining_timeout(started_at, timeout)
+                .ok_or_else(|| TransportErrorKind::Io(io::ErrorKind::TimedOut.into()))?;
+            let tcp = tcp_dial(socket_address, tcp_config, remaining).await?;
 
-            match crate::runtime::timeout(timeout, client_async_with_config(url, tcp, None)).await {
+            let remaining = remaining_timeout(started_at, timeout)
+                .ok_or_else(|| TransportErrorKind::Io(io::ErrorKind::TimedOut.into()))?;
+            match crate::runtime::timeout(remaining, client_async_with_config(url, tcp, None)).await
+            {
                 Err(_) => Err(TransportErrorKind::Io(io::ErrorKind::TimedOut.into())),
                 Ok(res) => Ok((original.unwrap_or(addr), {
                     let (stream, _) = res.map_err(|err| {
@@ -80,9 +86,10 @@ impl TransportDial for WsTransport {
                 // Why do this?
                 // Because here need to save the original address as an index to open the specified protocol.
                 let task = connect(
-                    dns.map_err(|(multiaddr, io_error)| {
-                        TransportErrorKind::DnsResolverError(multiaddr, io_error)
-                    }),
+                    dns.with_timeout(self.timeout)
+                        .map_err(|(multiaddr, io_error)| {
+                            TransportErrorKind::DnsResolverError(multiaddr, io_error)
+                        }),
                     self.timeout,
                     Some(address),
                     self.tcp_config,

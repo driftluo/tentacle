@@ -444,6 +444,17 @@ mod os {
         }
     }
 
+    /// Remaining time from a single overall deadline started at `started_at`.
+    #[inline]
+    pub(crate) fn remaining_timeout(
+        started_at: std::time::Instant,
+        total: Duration,
+    ) -> Option<Duration> {
+        total
+            .checked_sub(started_at.elapsed())
+            .filter(|remaining| !remaining.is_zero())
+    }
+
     /// ws/tcp common listen realization
     #[inline(always)]
     pub async fn tcp_listen(

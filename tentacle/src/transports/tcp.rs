@@ -1,6 +1,12 @@
 use futures::{TryFutureExt, future::ok};
 use std::{
-    collections::HashMap, future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration,
+    collections::HashMap,
+    future::Future,
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 #[cfg(feature = "tls")]
@@ -11,7 +17,7 @@ use crate::{
     runtime::TcpStream,
     service::config::TcpSocketConfig,
     transports::{
-        Result, TcpListenMode, TransportDial, TransportFuture, TransportListen,
+        Result, TcpListenMode, TransportDial, TransportFuture, TransportListen, remaining_timeout,
         tcp_base_listen::{TcpBaseListenerEnum, UpgradeMode, bind},
         tcp_dial,
     },
@@ -25,10 +31,13 @@ async fn connect(
     original: Option<Multiaddr>,
     tcp_config: TcpSocketConfig,
 ) -> Result<(Multiaddr, TcpStream)> {
+    let started_at = Instant::now();
     let addr = address.await?;
     match multiaddr_to_socketaddr(&addr) {
         Some(socket_address) => {
-            let stream = tcp_dial(socket_address, tcp_config, timeout).await?;
+            let remaining = remaining_timeout(started_at, timeout)
+                .ok_or_else(|| TransportErrorKind::Io(io::ErrorKind::TimedOut.into()))?;
+            let stream = tcp_dial(socket_address, tcp_config, remaining).await?;
             Ok((original.unwrap_or(addr), stream))
         }
         None => Err(TransportErrorKind::NotSupported(original.unwrap_or(addr))),
@@ -95,9 +104,10 @@ impl TransportListen for TcpTransport {
         match DnsResolver::new(address.clone()) {
             Some(dns) => {
                 let task = bind(
-                    dns.map_err(|(multiaddr, io_error)| {
-                        TransportErrorKind::DnsResolverError(multiaddr, io_error)
-                    }),
+                    dns.with_timeout(self.timeout)
+                        .map_err(|(multiaddr, io_error)| {
+                            TransportErrorKind::DnsResolverError(multiaddr, io_error)
+                        }),
                     self.tcp_config,
                     self.listen_mode,
                     #[cfg(feature = "tls")]
@@ -134,9 +144,10 @@ impl TransportDial for TcpTransport {
                 // Why do this?
                 // Because here need to save the original address as an index to open the specified protocol.
                 let task = connect(
-                    dns.map_err(|(multiaddr, io_error)| {
-                        TransportErrorKind::DnsResolverError(multiaddr, io_error)
-                    }),
+                    dns.with_timeout(self.timeout)
+                        .map_err(|(multiaddr, io_error)| {
+                            TransportErrorKind::DnsResolverError(multiaddr, io_error)
+                        }),
                     self.timeout,
                     Some(address),
                     self.tcp_config,
@@ -148,5 +159,46 @@ impl TransportDial for TcpTransport {
                 Ok(TransportFuture::new(Box::pin(dial)))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::connect;
+    use crate::{
+        error::TransportErrorKind, multiaddr::Multiaddr, service::config::TcpSocketConfig,
+    };
+    use std::{
+        io,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn tcp_connect_returns_timeout_when_dns_consumes_overall_budget() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let slow_resolve = async {
+                crate::runtime::delay_for(Duration::from_millis(80)).await;
+                Ok("/ip4/127.0.0.1/tcp/1".parse::<Multiaddr>().unwrap())
+            };
+
+            let t0 = Instant::now();
+            let err = connect(
+                slow_resolve,
+                Duration::from_millis(50),
+                Some("/dns4/slow.invalid/tcp/1".parse().unwrap()),
+                TcpSocketConfig::default(),
+            )
+            .await
+            .expect_err("exhausted overall timeout must fail before tcp_dial");
+
+            assert!(t0.elapsed() >= Duration::from_millis(70));
+            match err {
+                TransportErrorKind::Io(io_err) => {
+                    assert_eq!(io_err.kind(), io::ErrorKind::TimedOut);
+                }
+                other => panic!("expected Io(TimedOut), got {other:?}"),
+            }
+        });
     }
 }
