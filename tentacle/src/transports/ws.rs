@@ -1,4 +1,4 @@
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use futures::{Sink, StreamExt, TryFutureExt, future::ok};
 use log::debug;
 use std::{
@@ -100,7 +100,7 @@ impl TransportDial for WsTransport {
 #[derive(Debug)]
 pub struct WsStream {
     inner: WebSocketStream<TcpStream>,
-    recv_buf: Vec<u8>,
+    recv_buf: Bytes,
     pending_ping: Option<Bytes>,
     already_send_close: bool,
 }
@@ -109,7 +109,7 @@ impl WsStream {
     pub fn new(inner: WebSocketStream<TcpStream>) -> Self {
         WsStream {
             inner,
-            recv_buf: Vec::new(),
+            recv_buf: Bytes::new(),
             pending_ping: None,
             already_send_close: false,
         }
@@ -158,8 +158,14 @@ impl WsStream {
         // calculate number of bytes that we can copy
         let n = ::std::cmp::min(buf.remaining(), self.recv_buf.len());
 
-        // Copy data to the output buffer
-        buf.put_slice(self.recv_buf.drain(..n).as_slice());
+        // Copy data to the output buffer and advance in O(1).
+        buf.put_slice(&self.recv_buf[..n]);
+        self.recv_buf.advance(n);
+        if self.recv_buf.is_empty() {
+            // Drop the backing allocation once fully drained so large frames
+            // do not remain pinned for the lifetime of the stream.
+            self.recv_buf = Bytes::new();
+        }
 
         n
     }
@@ -182,17 +188,14 @@ impl AsyncRead for WsStream {
         match self.inner.poll_next_unpin(cx) {
             Poll::Ready(Some(Ok(t))) => {
                 let data = match t {
-                    Message::Binary(data) => data.to_vec(),
+                    Message::Binary(data) => data,
                     Message::Close(_) => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
                     Message::Ping(data) => {
                         self.pending_ping = Some(data);
                         self.respond_ping(cx)?;
-                        Vec::new()
+                        Bytes::new()
                     }
-                    Message::Pong(_) => Vec::new(),
-                    Message::Text(_) => Vec::new(),
-                    // never reach this branch
-                    Message::Frame(_) => Vec::new(),
+                    Message::Pong(_) | Message::Text(_) | Message::Frame(_) => Bytes::new(),
                 };
 
                 if data.is_empty() {
@@ -284,5 +287,51 @@ impl AsyncWrite for WsStream {
             .as_mut()
             .poll_close(cx)
             .map_err(|_| io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::SinkExt;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+
+    #[tokio::test]
+    async fn ws_stream_drain_releases_backing_buffer_when_empty() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let ws = accept_async(tcp).await.unwrap();
+            WsStream::new(ws)
+        });
+
+        let client_tcp = TcpStream::connect(addr).await.unwrap();
+        let url = format!("ws://{}", addr);
+        let (mut client_ws, _) = client_async_with_config(url, client_tcp, None)
+            .await
+            .unwrap();
+        let mut server_ws = server_task.await.unwrap();
+
+        let payload = vec![0x5Au8; 64 * 1024];
+        client_ws
+            .send(Message::Binary(payload.clone().into()))
+            .await
+            .unwrap();
+
+        // Read in small chunks to exercise `WsStream::recv_buf` partial draining.
+        let mut received = Vec::with_capacity(payload.len());
+        let mut chunk = [0u8; 1024];
+        while received.len() < payload.len() {
+            let n = server_ws.read(&mut chunk).await.unwrap();
+            assert!(n > 0);
+            received.extend_from_slice(&chunk[..n]);
+        }
+        assert_eq!(received, payload);
+        assert!(server_ws.recv_buf.is_empty());
+        assert_eq!(server_ws.recv_buf.as_ptr(), Bytes::new().as_ptr());
     }
 }

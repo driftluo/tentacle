@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 #[cfg(not(target_family = "wasm"))]
 use crate::service::helper::Listener;
@@ -1100,7 +1100,7 @@ where
     #[inline]
     async fn session_open<H>(
         &mut self,
-        mut handle: H,
+        handle: H,
         remote_pubkey: Option<PublicKey>,
         address: Multiaddr,
         ty: SessionType,
@@ -1114,11 +1114,10 @@ where
         {
             Some(c) => c,
             None => {
-                // Rejected (duplicate / peer-id mismatch); ensure the byte
-                // stream is closed.
-                crate::runtime::spawn(async move {
-                    let _ignore = handle.shutdown().await;
-                });
+                // Rejected (duplicate / peer-id mismatch); drop the handle immediately
+                // so the underlying socket FD and buffers are released without spawning
+                // a detached shutdown task that can hang on a stalled peer.
+                drop(handle);
                 return;
             }
         };
@@ -1826,5 +1825,162 @@ where
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use crate::{
+        builder::ServiceBuilder,
+        secio::SecioKeyPair,
+        service::{ServiceError, ServiceEvent},
+        traits::ServiceHandle,
+    };
+    use std::{
+        io,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::ReadBuf;
+
+    struct NoopServiceHandle;
+
+    #[async_trait::async_trait]
+    impl ServiceHandle for NoopServiceHandle {
+        async fn handle_error(&mut self, _context: &mut ServiceContext, _error: ServiceError) {}
+        async fn handle_event(&mut self, _context: &mut ServiceContext, _event: ServiceEvent) {}
+    }
+
+    struct StalledShutdownStream {
+        dropped: Arc<AtomicBool>,
+        shutdown_polled: Arc<AtomicBool>,
+    }
+
+    impl Drop for StalledShutdownStream {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl AsyncRead for StalledShutdownStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for StalledShutdownStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.shutdown_polled.store(true, Ordering::SeqCst);
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn session_open_drops_rejected_handle_immediately_without_stalling_on_shutdown() {
+        let local_key = SecioKeyPair::secp256k1_generated();
+        let peer_key = SecioKeyPair::secp256k1_generated();
+        let other_key = SecioKeyPair::secp256k1_generated();
+
+        let mut service = ServiceBuilder::default()
+            .handshake_type(local_key.into())
+            .build(NoopServiceHandle);
+        let mut inner = service.inner_service.take().unwrap();
+
+        // Register an existing session for `peer_key`.
+        let (sess_tx, _sess_rx) = priority_mpsc::channel(8);
+        let existing_addr: Multiaddr = format!(
+            "/ip4/127.0.0.1/tcp/12345/p2p/{}",
+            peer_key.peer_id().to_base58()
+        )
+        .parse()
+        .unwrap();
+        let existing_ctx = Arc::new(SessionContext::new(
+            SessionId::new(1),
+            existing_addr.clone(),
+            SessionType::Inbound,
+            Some(peer_key.public_key()),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        inner.sessions.insert(
+            SessionId::new(1),
+            SessionController::new(sess_tx, existing_ctx),
+        );
+
+        // 1. RepeatedConnection rejection must drop `handle` immediately without polling `shutdown`.
+        let dup_dropped = Arc::new(AtomicBool::new(false));
+        let dup_shutdown_polled = Arc::new(AtomicBool::new(false));
+        let dup_stream = StalledShutdownStream {
+            dropped: Arc::clone(&dup_dropped),
+            shutdown_polled: Arc::clone(&dup_shutdown_polled),
+        };
+        let listen_addr: Multiaddr = "/ip4/127.0.0.1/tcp/8115/ws".parse().unwrap();
+        inner
+            .session_open(
+                dup_stream,
+                Some(peer_key.public_key()),
+                existing_addr,
+                SessionType::Inbound,
+                Some(listen_addr),
+            )
+            .await;
+
+        assert!(
+            dup_dropped.load(Ordering::SeqCst),
+            "rejected RepeatedConnection handle must be dropped immediately"
+        );
+        assert!(
+            !dup_shutdown_polled.load(Ordering::SeqCst),
+            "rejected RepeatedConnection handle must not spawn an untimed shutdown()"
+        );
+
+        // 2. PeerIdNotMatch rejection must also drop `handle` immediately.
+        let mismatch_dropped = Arc::new(AtomicBool::new(false));
+        let mismatch_shutdown_polled = Arc::new(AtomicBool::new(false));
+        let mismatch_stream = StalledShutdownStream {
+            dropped: Arc::clone(&mismatch_dropped),
+            shutdown_polled: Arc::clone(&mismatch_shutdown_polled),
+        };
+        let wrong_peer_addr: Multiaddr = format!(
+            "/ip4/127.0.0.1/tcp/12346/p2p/{}",
+            peer_key.peer_id().to_base58()
+        )
+        .parse()
+        .unwrap();
+        inner
+            .session_open(
+                mismatch_stream,
+                Some(other_key.public_key()),
+                wrong_peer_addr,
+                SessionType::Outbound,
+                None,
+            )
+            .await;
+
+        assert!(
+            mismatch_dropped.load(Ordering::SeqCst),
+            "rejected PeerIdNotMatch handle must be dropped immediately"
+        );
+        assert!(
+            !mismatch_shutdown_polled.load(Ordering::SeqCst),
+            "rejected PeerIdNotMatch handle must not spawn an untimed shutdown()"
+        );
     }
 }
